@@ -4771,7 +4771,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
 #undef EC
 }
 
-// Layer-major super-chunk prefill (single GPU, no dump, no drafter):
+// Layer-major super-chunk prefill (single GPU, no dump; the drafter's taps carved with the rest):
 // A long prompt in fewer passes: the prefill scratch for a pass of T tokens (~256 KB a token) is lent by the expert
 // cache (ExpertCache::lend), which a long prefill streams through anyway, and given back afterwards - so the passes
 // can be as long as the cache allows without the decode's cache being smaller (IK2_BORROW=0: off).
@@ -4785,6 +4785,9 @@ struct BigScratch {
     float* lg = nullptr;
     uint16_t* lg16 = nullptr;
     size_t lg_cap = 0;
+    float *lp_pre = nullptr, *lp_bank = nullptr;   // (a looped core's, Work's)
+    float* taps = nullptr;                         // (the drafter's: g_taps, g_taps_ld)
+    int taps_ld = 0;
 };
 // the scratch of a T-token pass, carved from base (or only its size, base null)
 size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_t lg_have, Work* W, uint8_t* base) {
@@ -4819,12 +4822,21 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
     const bool new_lg = lg_want > lg_have;
     float* lg = new_lg ? (float*) take(lg_want * 4) : nullptr;
     uint16_t* lg16 = new_lg ? (uint16_t*) take(lg_want * 2) : nullptr;
+    // a looped core: the stream its first pass is given, and the bank a later pass reads (the pass before's blocks
+    // after its first, and its final stream)
+    const size_t n_bank = c.n_pass > 1 ? (size_t) (c.core1 - c.core0) / c.block : 0;
+    float* lp_pre = n_bank ? (float*) take(T * C * 4) : nullptr;
+    float* lp_bank = n_bank ? (float*) take(n_bank * T * C * 4) : nullptr;
+    // the drafter's taps of the pass's rows
+    float* taps = g_taps ? (float*) take((size_t) (g_final_tap + 1) * T * C * 4) : nullptr;
     if (W && base) {
         W->h = h, W->r = r, W->tmp = tmp, W->blocks = blocks, W->xq16_sup = xq, W->pos = pos, W->rlog = rlog;
         W->route_d = route, W->ex16 = ex16, W->h16 = h16, W->y32 = y32;
         W->sg = sg, W->su = su, W->wt = wt, W->wtr = wtr, W->gidx = gidx, W->inv = inv;
         if (new_gu) W->gu32 = gu32, W->qkv = gu32, W->lg16 = (uint16_t*) gu32;
         if (new_lg) W->lg = lg, W->lg16 = lg16, W->lg_cap = lg_want;
+        if (n_bank) W->lp_pre = lp_pre, W->lp_bank = lp_bank;
+        if (taps) g_taps = taps, g_taps_ld = T;
         W->blk_ld = (size_t) T;
         W->T_sup = T;
     }
@@ -4837,21 +4849,31 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     const Config& c = M.c;
     // the attention's scratch for 256 queries against the whole context: few, large GEMMs (the default ~400 MB left
     // room for only ~20 queries a step at 100k tokens) - also lent for a short prompt at the end of a long context
-    const size_t lg_want = (g_flash && !g_kv_fp8 && c.D == 128) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
-    const bool long_ctx = lg_want > W.lg_cap;
+    size_t lg_want = (g_flash && !g_kv_fp8 && c.D == 128) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
+    bool long_ctx = lg_want > W.lg_cap;
     if (n <= W.T_sup && !long_ctx) return W.T_sup;
-    int p = -1;
-    size_t most = 0;
+    // The pool that can lend the most.  prefetch_layer still needs two layers' slots live in it through the prompt:
+    // its own ones that are left and, with IK2_KV_LEND, the K / V arrays' ends the prompt's last rows leave free
+    // (only its own slots are lent: the arrays' ends come and go with the context).
+    int p = -1, k_max = 0;
     for (size_t i = 0; i < EC.pools.size(); ++i) {
-        const size_t b = (size_t) EC.pools[i].n_active * EC.pools[i].slot_bytes;
-        if (b > most) most = b, p = (int) i;
+        const auto& Q = EC.pools[i];
+        const int ext = EC.kv.pool == (int) i ? std::min(EC.kv.on, EC.kv_levels_for(ctx_end, 0)) * EC.kv.n_arr : 0;
+        const int k = std::min(Q.n_active, Q.n_active + ext - (2 * c.E + 80));
+        if (k > 0 && (p < 0 || (size_t) k * Q.slot_bytes > (size_t) k_max * EC.pools[p].slot_bytes)) p = (int) i, k_max = k;
     }
     if (p < 0) return W.T_sup;
     const auto& P = EC.pools[p];
-    const int k_max = P.n_active - (2 * c.E + 80);   // (prefetch_layer still needs two layers' slots)
-    if (k_max <= 0) return W.T_sup;
     const size_t avail = (size_t) k_max * P.slot_bytes;
-    const size_t lg_bytes = long_ctx ? (lg_want * 4 + 255) / 256 * 256 + lg_want * 2 + 256 : 0;
+    // (the attention's scratch takes at most a quarter of it: a small card has no room for 256 queries a step against
+    //  a long context, and longer passes save more copies than its fewer, larger GEMMs save time)
+    auto lg_bytes_of = [](size_t f) { return (f * 4 + 255) / 256 * 256 + f * 2 + 256; };
+    if (long_ctx && lg_bytes_of(lg_want) > avail / 4) {
+        lg_want = avail / 4 / 6;
+        long_ctx = lg_want > W.lg_cap;
+        if (!long_ctx) lg_want = 0;
+    }
+    const size_t lg_bytes = long_ctx ? lg_bytes_of(lg_want) : 0;
     if (lg_bytes >= avail) return W.T_sup;
     int T = W.T_sup;
     if (n > W.T_sup) {
@@ -4878,6 +4900,7 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     bs.ex16 = W.ex16, bs.h16 = W.h16, bs.pos = W.pos, bs.route_d = W.route_d, bs.gidx = W.gidx, bs.inv = W.inv;
     bs.blk_ld = W.blk_ld, bs.T_sup = W.T_sup;
     bs.lg = W.lg, bs.lg16 = W.lg16, bs.lg_cap = W.lg_cap;
+    bs.lp_pre = W.lp_pre, bs.lp_bank = W.lp_bank, bs.taps = g_taps, bs.taps_ld = g_taps_ld;
     if (T > W.T_sup) {
         big_carve(c, T, W.gu32_bytes, lg_want, W.lg_cap, &W, base);
     } else {   // only the attention's scratch
@@ -4897,15 +4920,19 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
     W.ex16 = bs.ex16, W.h16 = bs.h16, W.pos = bs.pos, W.route_d = bs.route_d, W.gidx = bs.gidx, W.inv = bs.inv;
     W.blk_ld = bs.blk_ld, W.T_sup = bs.T_sup;
     W.lg = bs.lg, W.lg16 = bs.lg16, W.lg_cap = bs.lg_cap;
+    W.lp_pre = bs.lp_pre, W.lp_bank = bs.lp_bank, g_taps = bs.taps, g_taps_ld = bs.taps_ld;
     EC.give_back(bs.pool);
     bs.pool = -1;
 }
 
 // Sweeps each layer once across up to W.T_sup tokens (sub-chunked attention for KV/attention scratch, then one combined MoE pass).
+// A looped core (Inkling-2-Mini) as forward() runs it, its per-token steps sub_chunk rows at a time (their scratch -
+// W.lp_msg, lp_in, lp_g, xq - is the chunk's); the pass's own state (lp_pre, lp_bank) is the pass's rows.
 void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chunk, OutMode out_mode,
                          std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, int slot = 0) {
     const Config& c = M.c;
     const int C = c.C;
+    k::enable_grouped_tensor_products(allow_short_batch_products());   // (as forward() does)
     use_dev(M.L[0].dev);
     Work& W = dev_work(g_cur);
     ExpertCache& EC = dev_cache(g_cur);
@@ -4947,22 +4974,68 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         use_dev(0);
         prefetch_layer(M, ll, W, EC, T, nullptr, g_tp ? -1 : 0, ahead);
     };
+    // (the layer of the visit ahead: a looped core's last layer is followed by its first again)
     if (pf)
-        for (int ll = 0; ll < depth; ++ll) prefetch(ll, ll + 1);
-    int nb = 0;
-    for (int vis = 0; vis < c.n_visit; ++vis) {   // (no loop here: a looped model's prompts go through forward())
+        for (int vv = 0; vv < depth && vv < c.n_visit; ++vv) prefetch(M.V[vv].l, vv + 1);
+    const size_t TC = (size_t) T * C;
+    auto blk = [&](int i, int off) { return W.blocks + ((size_t) i * W.blk_ld + off) * C; };
+    // a later pass's messages for rows [off, off + ts): q's, k's, v's, the MoE's, into W.lp_msg [4][ts][C]
+    auto messages = [&](Layer& Ly, int n_bank, int off, int ts) {
+        k::ResStates st{};
+        for (int i = 0; i < n_bank; ++i) st.st[i] = W.lp_bank + (size_t) i * TC + (size_t) off * C;
+        k::attn_res(st, n_bank, Ly.lp_query, 2, ts, C, 1e-6f, W.lp_msg, g_s);
+        k::attn_res(st, n_bank, Ly.lp_query + (size_t) 2 * C, 2, ts, C, 1e-6f, W.lp_msg + (size_t) 2 * ts * C, g_s);
+    };
+    int nb = 0, nb_pre = 0, n_bank = 0;   // (a looped core: the blocks before it, the states of the pass before's bank)
+    for (int vis = 0; vis < c.n_visit; ++vis) {
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis, slot);
         g_pf.start();
+        // A looped core's first pass keeps the stream it is given; a later one starts again from it and the blocks
+        // before the core, and reads the pass before through messages (as forward()).
+        if (c.n_pass > 1 && l == c.core0) {
+            if (M.V[vis].pass == 0) {
+                nb_pre = nb;
+                CU(cudaMemcpyAsync(W.lp_pre, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+            } else {
+                n_bank = 0;
+                for (int i = nb_pre + 1; i < nb; ++i, ++n_bank)
+                    CU(cudaMemcpyAsync(W.lp_bank + (size_t) n_bank * TC, blk(i, 0), TC * 4, cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(W.lp_bank + (size_t) n_bank * TC, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+                ++n_bank;
+                CU(cudaMemcpyAsync(W.h, W.lp_pre, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+                nb = nb_pre;
+            }
+        }
+        const bool looped = M.V[vis].pass > 0;
+        if (g_taps) {   // (the drafter's taps: the stream at the start of its visits)
+            const int tap = draft_tap(c, l, vis);
+            if (tap >= 0)
+                CU(cudaMemcpyAsync(g_taps + (size_t) tap * g_taps_ld * C, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+        }
         for (int off = 0; off < T; off += sub_chunk) {
             const int ts = std::min(sub_chunk, T - off);
+            if (looped) messages(Ly, n_bank, off, ts);
             run_layer_attn(M, Ly, l, ts, pos0 + off, W.h + (size_t) off * C, W.pos + off, nb, off,
-                           W.r + (size_t) off * C, W);
+                           W.r + (size_t) off * C, W, looped ? W.lp_msg : nullptr);
         }
         if (l % c.block == 0) ++nb;
-        {
+        if (looped) {   // (its message gates the MoE's input before the norm)
+            for (int off = 0; off < T; off += sub_chunk) {
+                const int ts = std::min(sub_chunk, T - off);
+                messages(Ly, n_bank, off, ts);
+                k::ResStates st{};
+                for (int i = 0; i < nb; ++i) st.st[i] = blk(i, off);
+                st.st[nb] = W.r + (size_t) off * C;
+                k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, ts, C, 1e-6f, W.xq, g_s);
+                const k::LoopGate gt{W.xq, W.lp_msg + (size_t) 3 * ts * C, Ly.lp_down[3], Ly.lp_forget[3],
+                                     Ly.lp_gain[3], W.xq};
+                loop_gates_chunk(W, &gt, 1, ts, C, c.rank, 1e-6f);
+                k::rms_f16(W.xq, Ly.ffn_norm, ts, C, c.eps, W.xq16_sup + (size_t) off * C, W.xq, g_s);
+            }
+        } else {
             k::ResStates st{};
-            for (int i = 0; i < nb; ++i) st.st[i] = W.blocks + (size_t) i * W.blk_ld * C;
+            for (int i = 0; i < nb; ++i) st.st[i] = blk(i, 0);
             st.st[nb] = W.r;
             k::RmsOuts outs{};
             outs.w[0] = Ly.ffn_norm;
@@ -4987,12 +5060,19 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
             std::fwrite(top_h, 4, S, g_trace);
         }
         run_prefill_moe(M, Ly, l, T, W.xq16_sup, top_h, w_h, W.r, W.h, W, EC, t_exp);
-        if (pf) prefetch(l + depth, depth);
+        if (pf && vis + depth < c.n_visit) prefetch(M.V[vis + depth].l, depth);
         g_pf.lap(g_pf.rest);
     }
     EC.scan = false;
     if (dual()) dev_cache(1).scan = false;
 
+    if (g_taps) {   // the drafter's final tap: every row's normed final stream (run_head's, a chunk of rows)
+        k::ResStates st{};
+        for (int i = 0; i < nb; ++i) st.st[i] = blk(i, 0);
+        st.st[nb] = W.h;
+        k::attn_res(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, W.tmp, g_s);
+        k::rms(W.tmp, M.out_norm, T, C, c.eps, g_taps + (size_t) g_final_tap * g_taps_ld * C, g_s);
+    }
     if (out_mode != OutMode::kNone) {
         g_pf.start();
         const int last = T - 1;
@@ -6253,11 +6333,20 @@ int main(int argc, char** argv) {
     W.nk_max = std::min(ctx, ctx);
     // Tokens a layer-major prefill pass (every expert not in VRAM streams in once a pass): 16384 when there is room
     // (a pass's scratch is ~280 KB a token: 4.6 GB, taken from the expert cache), else 4096.
-    // (a looped model's prompts go through forward(): forward_prefill_sup has no loop yet)
-    // ... nor the resident path's models: a pass borrows cache slots, which would evict experts
+    // (not the resident path's models: a pass borrows cache slots, which would evict experts)
     W.T_sup = ((n_gpu == 1 || dual()) && draft_path.empty() && c.n_pass == 1 && !g_fast_want && fr >= (20ULL << 30)) ? (fr >= (60ULL << 30) ? 16384 : 4096) : 0;
-    // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once)
-    if (W.T_sup > 0 && getenv("IK2_SUP")) W.T_sup = std::max(W.Tm, std::atoi(getenv("IK2_SUP")));
+    // A small card, a looped model or a drafter on one GPU: passes of the chunk, and longer ones in a scratch the
+    // expert cache lends while the prompt runs (big_begin) - on 8 GB a 512-token chunk copied each layer's experts in
+    // again for every chunk, nearly all of a prompt's time.
+    if (W.T_sup == 0 && n_gpu == 1 && !g_fast_want) W.T_sup = W.Tm;
+    // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once); 0: none,
+    // the prompt a chunk at a time through forward()
+    if (getenv("IK2_SUP")) {
+        const int v = std::atoi(getenv("IK2_SUP"));
+        W.T_sup = v <= 0 ? 0 : W.T_sup > 0 ? std::max(W.Tm, v) : 0;
+    }
+    // (the drafter's taps hold g_taps_ld rows: a longer pass takes its taps from a lent scratch, big_carve)
+    if (g_taps) W.T_sup = std::min(W.T_sup, g_taps_ld);
     const size_t Tm = W.Tm, S8 = Tm * c.K;
     const size_t T_buf = std::max(Tm, (size_t) W.T_sup), S_buf = T_buf * c.K;
     W.blk_ld = T_buf;
@@ -6361,8 +6450,8 @@ int main(int argc, char** argv) {
     W.gi_idx.assign(c.E, 0);
     W.logits = dalloc<float>((size_t) 16 * c.n_rows);
     if (c.n_pass > 1) {
-        W.lp_pre = work_alloc<float>(Tm * C);
-        W.lp_bank = work_alloc<float>((size_t)(n_core / c.block) * Tm *
+        W.lp_pre = work_alloc<float>(T_buf * C);   // (T_buf: a layer-major pass's rows, forward_prefill_sup)
+        W.lp_bank = work_alloc<float>((size_t)(n_core / c.block) * T_buf *
                                       C); // (the pass's blocks after its first, its final stream)
         W.lp_msg = work_alloc<float>(4 * Tm * C);
         W.lp_msg_all = dalloc<float>((size_t) n_core * 4 * C);
@@ -7875,6 +7964,10 @@ int main(int argc, char** argv) {
                         forward_prefill_sup(M, ids.data() + p0, n, (int) p0, sub_chunk,
                                             last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp);
                         if (last_c) last = std::move(lo);
+                        if (drafter) {   // (the drafter's context for these positions, from their taps)
+                            ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
+                            if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
+                        }
                         if (serve_maya) {   // (read, total, ms, tok/s, reused)
                             const double ms = (now() - t0) * 1e3;
                             std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
@@ -8169,18 +8262,22 @@ int main(int argc, char** argv) {
     int first_best = -1;
     const int T_sup = g_dev[0].W.T_sup;
     const int sub_chunk = std::min(g_dev[0].W.Tm, 512);
-    if (T_sup > 0 && (n_gpu == 1 || dual()) && !drafter && !all && (int) prompt.size() > 64) {
+    if (T_sup > 0 && (n_gpu == 1 || dual()) && !all && (int) prompt.size() > 64) {
         BigScratch bs;
         const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
         if (T_pass != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += T_pass) {
             const int n = std::min(T_pass, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();
-            const OutMode om = (last && gen > 0) ? OutMode::kArgmax : OutMode::kNone;
+            const OutMode om = (last && (gen > 0 || drafter)) ? OutMode::kArgmax : OutMode::kNone;
             std::vector<float> lo;
             std::vector<int> ag;
             forward_prefill_sup(M, prompt.data() + p0, n, p0, sub_chunk, om, lo, &ag, t_exp);
             if (last && !ag.empty()) first_best = ag[0];
+            if (drafter) {
+                ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0);
+                if (last) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
+            }
         }
         big_end(g_dev[0].W, dev_cache(0), bs);
     } else {

@@ -306,9 +306,8 @@ The default config keeps every expert in VRAM with a context of 344,064 and the 
 Thinking off (`reasoning_effort` `none`, `enable_thinking` false) has the prompt open the answer's text segment:
 the model has no switch for its thinking, only the effort level, and at the lowest it still thinks a little.
 
-Not done: two GPUs with a loop (the engine refuses them), the loop in the layer-major prompt passes (`IK2_SUP`: off
-for a looped model), a second card for the KV cache (a million tokens is 16 GiB of it), the drafter's own launches
-as a graph (2-3 ms a step now).
+Not done: two GPUs with a loop (the engine refuses them), a second card for the KV cache (a million tokens is 16 GiB
+of it), the drafter's own launches as a graph (2-3 ms a step now).
 
 
 ### Native context on one 24 GiB Ampere GPU

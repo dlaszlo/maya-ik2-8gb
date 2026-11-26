@@ -1609,6 +1609,7 @@ struct ExpertCache {
         return b;
     }
     uint64_t& slot_sseq(int handle) { return pools[handle >> 20].sseq[handle & 0xfffff]; }
+    uint64_t& slot_used(int handle) { return pools[handle >> 20].used[handle & 0xfffff]; }
     // the slot of expert e of layer l, its blocks copied in if missing; pinned for this tick (not evicted in it)
     // st: the stream the copy is queued on; *missed (given): whether it was copied in now
     // copy false: the slot is taken but its blocks are the caller's to copy in (copy_in)
@@ -2417,7 +2418,10 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
             const double pe = (U.use[(size_t) l * E + e] + 0.5) / (U.use_tot[l] + 0.5 * E);
             if (1.0 - std::pow(1.0 - pe, picks) < thr) continue;
         }
-        uint8_t* dst = EC.get(Ly, l, e, t, g_cs, nullptr, false, true);
+        // (the slot is taken at the current tick, so that no slot of the layer still being computed - its tick - is
+        //  the one given up: the copy would overwrite its expert under the running kernels.  Then it is kept till t.)
+        uint8_t* dst = EC.get(Ly, l, e, EC.tick, g_cs, nullptr, false, true);
+        EC.slot_used(EC.last_handle) = t;
         EC.copy_in(Ly, e, dst, g_cs);
         W.pf_bs[pr][e] = n / Work::kMissBatch;
         if (++n % Work::kMissBatch == 0) CU(cudaEventRecord(W.pf_evs[pr][n / Work::kMissBatch - 1], g_cs));

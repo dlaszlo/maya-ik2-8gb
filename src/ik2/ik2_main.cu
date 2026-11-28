@@ -5436,13 +5436,18 @@ struct SuffixStats {
     int offered = 0;
     int accepted = 0;
     int cap = 0;          // (IK2_SUFFIX_CAP: this request's)
+    int alt_forwards = 0, alt_accepted = 0;   // (the windows from the second source, IK2_SUFFIX_ALT)
 };
+// IK2_SUFFIX_ALT=1: a request may give a second source of proposals (GEN's copy_src=ids, segments apart by -1): the
+// server's other spelling of what the conversation holds - its tool results JSON-escaped as the model writes them in
+// a call, its calls' strings as a tool result shows them.  Looked in when the request's own tokens have no match.
+bool g_suffix_alt = false;
 // the token picked from a window's row j of logits (row j: what follows the window's input j); the row is null when
 // the window gave its rows' candidates instead (cand_rows: rcand(j), run_head's kCand)
 using RowSampler = std::function<int(const float*, int)>;
 int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remaining, const std::vector<int>& stops,
                   std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample = {},
-                  bool cand_rows = false) {
+                  bool cand_rows = false, const std::vector<int>* alt = nullptr) {
     const int match = suffix_match;
     const int end = (int)hist.size();
     if (!suffix_window || remaining < suffix_min || end < 2 * match) return 0;
@@ -5453,23 +5458,43 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
             std::equal(hist.begin() + src - match + 1, hist.begin() + src, hist.end() - match + 1))
             break;
     }
-    if (src < floor) return 0;
+    // the proposal's source: the request's own tokens, else the second one (alt: its segment's end bounds it)
+    const int* sp = hist.data();
+    int sp_end = end;
+    if (src < floor) {
+        if (!alt || alt->empty()) return 0;
+        const std::vector<int>& A = *alt;
+        int s2 = (int) A.size() - 2;   // (a source token with one after it)
+        int s2_end = 0;                // (its segment's end)
+        for (; s2 >= match - 1; --s2) {
+            if (A[s2] != anchor || !std::equal(A.begin() + s2 - match + 1, A.begin() + s2, hist.end() - match + 1))
+                continue;
+            s2_end = s2 + 1;
+            while (s2_end < (int) A.size() && A[s2_end] >= 0) ++s2_end;
+            if (s2_end - s2 >= suffix_min) break;   // (one that ends its segment too soon: an earlier one may not)
+        }
+        if (s2 < match - 1) return 0;
+        src = s2, sp = A.data(), sp_end = s2_end;
+    }
     int matched = match;
-    while (matched < suffix_window && src >= matched && hist[src - matched] == hist[end - matched])
+    // (both ends bound it: a second source's match can sit further in than the request has tokens)
+    while (matched < suffix_window && src >= matched && matched < end && sp[src - matched] == hist[end - matched])
         ++matched;
-    int n = std::min({suffix_window, remaining, end - src, std::max(suffix_min, 2 * matched - 8)});
+    int n = std::min({suffix_window, remaining, sp_end - src, std::max(suffix_min, 2 * matched - 8)});
     if (suffix_cap0) n = std::min(n, stats.cap ? stats.cap : suffix_cap0);
     if (n < suffix_min) return 0;
     std::vector<float> logits;
     std::vector<int> predicted;
     ++stats.forwards;
     stats.offered += n - 1;
+    const bool from_alt = sp != hist.data();
+    stats.alt_forwards += from_alt;
     // (sampling from the rows' candidates: run_head finds them on the device for up to 16 rows, the 1000 largest
     //  logits the whole row's sampling looks at, so only those come to the host)
     const bool cand = sample && cand_rows && n <= 16;
     g_rec = true;
     const double tw = now();
-    forward(M, hist.data() + src, n, end, true, !sample ? OutMode::kArgmax : cand ? OutMode::kCand : OutMode::kLogits,
+    forward(M, sp + src, n, end, true, !sample ? OutMode::kArgmax : cand ? OutMode::kCand : OutMode::kLogits,
             std::string(), logits, &predicted, t_exp);
     g_rec = false;
     g_wtl.total += now() - tw, ++g_wtl.calls, g_wtl.tokens += n;
@@ -5479,8 +5504,8 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
     for (int i = 0; i < n; ++i) {
         const int picked = !sample ? predicted[i] : sample(cand ? nullptr : logits.data() + (size_t)i * M.c.n_vocab, i);
         next.push_back(picked);
-        if (i + 1 == n || picked != hist[src + i + 1]) break;
-        ++stats.accepted;
+        if (i + 1 == n || picked != sp[src + i + 1]) break;
+        ++stats.accepted, stats.alt_accepted += from_alt;
         if (std::find(stops.begin(), stops.end(), picked) != stops.end()) break;
     }
     const int used = (int)next.size();
@@ -5497,7 +5522,7 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
         std::vector<float> lo;
         std::vector<int> ag;
         for (int j = 0; j < used; ++j)
-            forward(M, hist.data() + src + j, 1, end + j, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
+            forward(M, sp + src + j, 1, end + j, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
     } else if (used < n)
         rollback(M, used);
     return used;
@@ -5820,6 +5845,7 @@ int main(int argc, char** argv) {
     g_cpu_group = !getenv("IK2_CPU_GROUP") || std::atoi(getenv("IK2_CPU_GROUP"));
     g_win_observe = !getenv("IK2_WIN_OBSERVE") || std::atoi(getenv("IK2_WIN_OBSERVE"));
     g_rec_fused = !getenv("IK2_REC_FUSED") || std::atoi(getenv("IK2_REC_FUSED"));
+    g_suffix_alt = getenv("IK2_SUFFIX_ALT") && std::atoi(getenv("IK2_SUFFIX_ALT"));
     g_x_cache_bias = getenv("IK2_X_CACHE_BIAS") ? (float) std::atof(getenv("IK2_X_CACHE_BIAS")) : 0.0f;
     g_lazy_after = getenv("IK2_LAZY_AFTER") && std::atoi(getenv("IK2_LAZY_AFTER"));
     g_x_miss_skip = getenv("IK2_X_MISS_SKIP") ? std::clamp((float) std::atof(getenv("IK2_X_MISS_SKIP")), 0.0f, 0.12f) : 0.0f;
@@ -5929,6 +5955,8 @@ int main(int argc, char** argv) {
         }
     }
 
+    // (the cache path's defaults - g_fast_want known: the resident path keeps its own)
+    if (!getenv("IK2_SUFFIX_ALT")) g_suffix_alt = !g_fast_want;   // (IK2_SUFFIX_ALT: on unless set)
     // the dense weights
     const double t_dense = now();
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
@@ -7955,7 +7983,8 @@ int main(int argc, char** argv) {
             eos_ids.push_back(199999);   // (Inkling 2's <|endoftext|>)
         }
         if (serve_maya) {
-            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d\n", g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0);
+            std::printf("INFO engine=ik2 engine_kind=ik2 model=Inkling-2 kv=%s ctx=%d gpus=%d resident=%d%s\n", g_kv_fp8 ? "fp8" : "f16", ctx, n_gpu, g_fast ? 1 : 0,
+                        g_suffix_alt && suffix_window ? " copy_src=1" : "");   // (the server then sends copy_src)
             std::printf("READY %d stop\n", ctx);
         } else {
             std::printf("@READY ctx %d\n", ctx);
@@ -8029,7 +8058,7 @@ int main(int argc, char** argv) {
                 }
                 continue;
             }
-            std::vector<int> stops;
+            std::vector<int> stops, copy_src;   // (copy_src: IK2_SUFFIX_ALT's second source of proposals)
             if (serve_maya) {
                 in >> max_new;
                 std::string w;
@@ -8047,6 +8076,7 @@ int main(int argc, char** argv) {
                     else if (k == "top_p") top_p = std::atof(v.c_str());
                     else if (k == "top_k") top_k = std::atoi(v.c_str());
                     else if (k == "seed") seed = std::atoll(v.c_str());
+                    else if (k == "copy_src" && g_suffix_alt) copy_src = parse_ints(v);   // (IK2_SUFFIX_ALT)
                 }
                 stops = eos_ids;
             } else {
@@ -8342,7 +8372,7 @@ int main(int argc, char** argv) {
                     suffix_base = i + 1;
                     const int n =
                         verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample,
-                                      use_cand);
+                                      use_cand, copy_src.empty() ? nullptr : &copy_src);
                     if (n && spec_on) {   // (the drafter's context for the kept positions: their taps)
                         ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) hist.size());
                         ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
@@ -8426,8 +8456,10 @@ int main(int argc, char** argv) {
                 hist.push_back(tok);
             }
             if (suffix_stats.forwards)
-                std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals\n",
-                             suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered);
+                std::fprintf(stderr, "suffix: %d target forwards verified %d inputs, accepted %d/%d proposals; from the "
+                             "second source (%zu tokens) %d forwards, %d accepted\n",
+                             suffix_stats.forwards, suffix_stats.inputs, suffix_stats.accepted, suffix_stats.offered,
+                             copy_src.size(), suffix_stats.alt_forwards, suffix_stats.alt_accepted);
             if (getenv("IK2_STATS")) print_window_timeline();
             if (spec_on && getenv("IK2_STATS")) {
                 std::fprintf(stderr, "speculative: %llu windows, %llu of %llu drafts accepted, %llu plain tokens\n",

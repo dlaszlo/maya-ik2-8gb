@@ -56,7 +56,7 @@ from urllib.parse import parse_qs, unquote, urlsplit
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "tools"))
 sys.path.insert(0, str(ROOT))   # run as a script (run-<model>.bat) as well as a module
-from serve import ds4_vision, gpu_map, hy4_vision, ik2_modes, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
+from serve import ds4_vision, gpu_map, hy4_vision, ik2_copy, ik2_modes, loop_guard, mm3_vision, model_api, model_pull, models, savings  # noqa: E402
 from serve import attach, mixed_gpus  # noqa: E402
 from serve import glm_link  # noqa: E402  GLM on an AMD APU + an NVIDIA card ("mixed_gpus")
 
@@ -1366,7 +1366,11 @@ class StrataEngine:
         # maya-ik2 accepts wider candidate sets than the older engines. Preserve its
         # requested top_k (including zero); the engine applies its own 1000-token cap.
         limit = None if getattr(self, "info", {}).get("engine_kind") == "ik2" else 64
-        return self.sampling_keys(sampling, top_k_limit=limit)
+        keys = self.sampling_keys(sampling, top_k_limit=limit)
+        src = (sampling or {}).get("_copy_src")   # (maya-ik2 with IK2_SUFFIX_ALT: its second copy source, ik2_copy)
+        if src and getattr(self, "info", {}).get("copy_src") == 1:
+            keys += " copy_src=" + ",".join(str(int(t)) for t in src)
+        return keys
 
     @staticmethod
     def sampling_keys(sampling: dict, *, top_k_limit: int | None = 64) -> str:
@@ -3809,6 +3813,11 @@ class Service:
         if getattr(self.template, "hy4", False) and getattr(self, "vision", None) is None:
             messages = hy4_tool_pictures_noted(messages)   # (a tool result's picture: a text note, not a 400)
         ids = self._as_written(self.render_ids(messages, tools, kwargs, prefill))   # (Qwen3.x: the model's own ids)
+        if getattr(self.template, "inkling", False) and \
+                (getattr(self.engine, "info", {}) or {}).get("copy_src") == 1:   # (maya-ik2, IK2_SUFFIX_ALT)
+            if getattr(self, "_copy_src", None) is None:
+                self._copy_src = ik2_copy.CopySource()
+            given["_copy_src"] = self._copy_src.ids(self.tok, messages)
         self.embeddings.path = None
         media = media_of(messages)
         if media and self.text_only() and getattr(self.template, "glm_dsa", False) and \
@@ -5231,6 +5240,7 @@ def run_with_mcp(svc: Service, hub, messages, tools, kw, ids, thinking, max_new,
         sampling["_blocked"] = kw.get("_blocked")
         sampling["_think_resume"] = kw.get("_think_resume")
         sampling["_think_max"] = kw.get("_think_max")          # (GLM-5.3: Max's long budget, Service.asked_max)
+        sampling["_copy_src"] = kw.get("_copy_src")       # (maya-ik2: the second copy source, ik2_copy)
     yield "done", {**done, "completion_tokens": total, "prompt_tokens": len(ids)}
 
 
@@ -6037,7 +6047,8 @@ def make_handler(svc: Service):
             if kw.get("_prefill"):
                 oreq = {**oreq, "_prefill": kw["_prefill"]}
             oreq = {**oreq, "_blocked": kw.get("_blocked"), "_think_resume": kw.get("_think_resume"),
-                    "_think_max": kw.get("_think_max")}         # (GLM-5.3: Max's long budget, Service.asked_max)
+                    "_think_max": kw.get("_think_max"),          # (GLM-5.3: Max's long budget, Service.asked_max)
+                    "_copy_src": kw.get("_copy_src")}            # (maya-ik2: the second copy source, ik2_copy)
             cancel = threading.Event()
             watch_client(self, cancel)
             chunks = openai_chunks(svc, oreq, ids, thinking, tools, max_new, cancel)
@@ -6901,6 +6912,7 @@ def make_handler(svc: Service):
                 sampling["_blocked"] = kw.get("_blocked")
                 sampling["_think_resume"] = kw.get("_think_resume")
                 sampling["_think_max"] = kw.get("_think_max")          # (GLM-5.3: Max's long budget, Service.asked_max)
+                sampling["_copy_src"] = kw.get("_copy_src")       # (maya-ik2: the second copy source, ik2_copy)
                 effective = {**svc.sampling_defaults, **svc.shared, **sampling}
                 config = {**req, **{k: effective[k] for k in ("temperature", "top_p") if k in effective}}
                 run = svc.run(ids, thinking, tools, max_new, sampling, cancel)
@@ -6939,6 +6951,7 @@ def make_handler(svc: Service):
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
+            req = {**req, "_copy_src": kw.get("_copy_src")}       # (maya-ik2: the second copy source, ik2_copy)
             _debug_req("openai", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             if not (req.get("stream") and req.get("strata_resume") is True):   # (the web app's runs on, by design)
@@ -7038,6 +7051,7 @@ def make_handler(svc: Service):
             req = {**req, "_blocked": kw.get("_blocked")}      # calls the loop guard blocks (Service.prepare)
             req = {**req, "_think_resume": kw.get("_think_resume")}
             req = {**req, "_think_max": kw.get("_think_max")}          # (GLM-5.3: Max's long budget, Service.asked_max)
+            req = {**req, "_copy_src": kw.get("_copy_src")}       # (maya-ik2: the second copy source, ik2_copy)
             _debug_req("anthropic", req, messages, tools, max_new, thinking, len(ids))
             cancel = threading.Event()
             watch_client(self, cancel)

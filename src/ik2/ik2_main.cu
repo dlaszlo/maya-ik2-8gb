@@ -408,7 +408,9 @@ double g_lazy_fit = 0;
 // IK2_CPU_SUM=0: off.  One token's CPU-lane rows are summed with their weights on the host and go up as one row
 // (9 KB).  A host-to-device copy of 28 KB and more - three experts' rows - is the copy engine's, where it queues
 // behind a lazy copy in flight (4.5 MB: 375 us); up to 24 KB a copy travels with the commands and does not wait.
-bool g_cpu_sum = true;
+// IK2_CPU_SUM=2: a verify window's too, a row a token (its picks on the CPU summed in their order, as one token's):
+// a 16-token window's hundred-odd rows (a megabyte a visit) go up as 16.  The sums' order is not the GPU combine's.
+int g_cpu_sum = 1;
 constexpr int kTokSlots = 128;      // the token path's picks a call at most (a verify window: 16 tokens of 8 picks)
 bool g_cpu_group = true;            // IK2_CPU_GROUP=0: every (token, expert) pick of the CPU lane a job of its own
 bool g_win_observe = true;          // IK2_WIN_OBSERVE=0: the cache policy does not see a verify window's picks
@@ -5292,7 +5294,23 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             }
             // (IK2_CPU_SUM: the CPU lane's rows are one row, their weights the host's - see g_cpu_sum)
             const bool cpu_sum = g_cpu_sum && T == 1 && n_jobs > 1;
+            // (IK2_CPU_SUM=2, a window: a row a token, its picks' job rows and weights in order)
+            const bool cpu_sum_w = g_cpu_sum >= 2 && T > 1 && n_jobs > 1;
+            int sum_rows = 0, sum_jr[kTokSlots], sum_tok[kTokSlots], n_sum = 0;
             float wt_cpu[kTokSlots];
+            if (cpu_sum_w) {
+                int tok_row[kTokSlots / 2];
+                std::fill(tok_row, tok_row + T, -1);
+                for (int i = 0; i < S; ++i) {
+                    if (late[i] != 2) continue;
+                    const int t = i / c.K;
+                    const bool first = tok_row[t] < 0;
+                    if (first) tok_row[t] = sum_rows++;
+                    sum_jr[n_sum] = id[i] - nh - nw, sum_tok[n_sum] = tok_row[t], wt_cpu[n_sum++] = wt[i];
+                    id[i] = nh + nw + tok_row[t];
+                    wt[i] = first ? 1.0f : 0.0f;
+                }
+            }
             if (cpu_sum) {
                 bool first = true;
                 for (int i = 0; i < S; ++i) {
@@ -5388,7 +5406,19 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                         for (int c2 = 0; c2 < C; ++c2) yh[c2] += wj * yj[c2];
                     }
                 }
-                CU(cudaMemcpyAsync(W.y32 + (size_t) (nh + nw) * C, yh, (size_t) (cpu_sum ? 1 : n_jobs) * C * 4,
+                // (a window's: token r's sum into row r, which is its first pick's row or one an earlier token's
+                //  sum has read already - the picks come in token order, a token's after the ones before it)
+                for (int q = 0; cpu_sum_w && q < n_sum; ++q) {
+                    float* yr = yh + (size_t) sum_tok[q] * C;
+                    const float* yj = yh + (size_t) sum_jr[q] * C;
+                    const float wj = wt_cpu[q];
+                    if (q == 0 || sum_tok[q] != sum_tok[q - 1])
+                        for (int c2 = 0; c2 < C; ++c2) yr[c2] = yj[c2] * wj;
+                    else
+                        for (int c2 = 0; c2 < C; ++c2) yr[c2] += wj * yj[c2];
+                }
+                const int up_rows = cpu_sum ? 1 : cpu_sum_w ? sum_rows : n_jobs;
+                CU(cudaMemcpyAsync(W.y32 + (size_t) (nh + nw) * C, yh, (size_t) up_rows * C * 4,
                                    cudaMemcpyHostToDevice, g_s));
             }
             if (g_lazy_after && n_lazy > 0) {   // (the CPU lane is done with the host memory: the copy has it alone)
@@ -6518,7 +6548,7 @@ int main(int argc, char** argv) {
     g_lazy_max = getenv("IK2_LAZY_MAX") ? std::atoi(getenv("IK2_LAZY_MAX")) : 0;
     g_lazy_per = getenv("IK2_LAZY_PER") ? std::atoi(getenv("IK2_LAZY_PER")) : 0;
     g_lazy_fit = getenv("IK2_LAZY_FIT_MS") ? std::atof(getenv("IK2_LAZY_FIT_MS")) * 1e-3 : 0;
-    g_cpu_sum = !getenv("IK2_CPU_SUM") || std::atoi(getenv("IK2_CPU_SUM"));
+    g_cpu_sum = getenv("IK2_CPU_SUM") ? std::clamp(std::atoi(getenv("IK2_CPU_SUM")), 0, 2) : 1;
     g_cpu_group = !getenv("IK2_CPU_GROUP") || std::atoi(getenv("IK2_CPU_GROUP"));
     g_win_observe = !getenv("IK2_WIN_OBSERVE") || std::atoi(getenv("IK2_WIN_OBSERVE"));
     g_rec_fused = !getenv("IK2_REC_FUSED") || std::atoi(getenv("IK2_REC_FUSED"));

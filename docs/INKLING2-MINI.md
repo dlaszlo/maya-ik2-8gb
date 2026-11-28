@@ -72,7 +72,7 @@ To pick the card, set `CUDA_VISIBLE_DEVICES` before the command.
 
 ## Configs
 
-All 5 configs are in [`docs/inkling2-mini/`](inkling2-mini/). For details on the 8 GB card setup, see [An 8 GB card](#an-8-gb-card).
+All 6 configs are in [`docs/inkling2-mini/`](inkling2-mini/). For details on the 8 GB card setup, see [An 8 GB card](#an-8-gb-card).
 
 | Config | Context | Drafter | Image encoder | VRAM |
 |---|---:|---|---|---:|
@@ -80,7 +80,8 @@ All 5 configs are in [`docs/inkling2-mini/`](inkling2-mini/). For details on the
 | `ik2-mini-long.json` | 344,064 | no | CPU | 23.3 GiB at start, 23.6 at 340K tokens |
 | `ik2-mini-text.json` | 344,064 | no | none | the same |
 | `ik2-mini-gpu-vision.json` | 262,144 | no | GPU, 1.3 GiB | 23.7 GiB |
-| `ik2-mini-8gb.json` | 16,384 | no | none | ~7 GiB (experts in host RAM) |
+| `ik2-mini-8gb.json` | 131,072 | yes (16,384 positions) | none | the card's free VRAM less 512 MiB (experts in host RAM) |
+| `ik2-mini-8gb-nodraft.json` | 131,072 | no | none | the same |
 
 **Check that every expert stays in VRAM.** The VRAM column is with nothing else on the card. If another program
 holds some of it, the configs above may not fit, and then the experts stay in host memory and decode runs at 50
@@ -161,20 +162,106 @@ Decode slows down with depth for a physical reason. 8 of the 48 layer visits att
 
 ## An 8 GB card
 
-[`ik2-mini-8gb.json`](inkling2-mini/ik2-mini-8gb.json) runs the same file on a card that holds a quarter of the experts. The experts stay in pinned host memory (14.7 GiB of RAM), the GPU keeps a 3.8 GiB cache of them, and the CPU computes each missing expert from host memory while the GPU runs the cached ones. Measured on a laptop with an RTX 5070 Laptop GPU (8 GB, PCIe 4.0 x8), a Ryzen 9 270 (AVX-512) and DDR5 that reads at 58 GB/s: 40 to 43 tok/s through the server on five chat prompts of 500 to 600 tokens, at a 16,384 token context. llama.cpp with its experts on the CPU gets 12.5 tok/s on the same laptop.
+[`ik2-mini-8gb.json`](inkling2-mini/ik2-mini-8gb.json) is this fork's setting for a card with 8 GB: a 131,072-token context and the drafter, whose own context is limited to 16,384 positions (`IK2_DRAFT_CTX`). [`ik2-mini-8gb-nodraft.json`](inkling2-mini/ik2-mini-8gb-nodraft.json) is the same without the drafter. Both run the same GGUF on a card that holds only a part of the experts: the experts stay in pinned host memory (14.7 GiB of RAM), the GPU keeps a cache of them in the VRAM the rest leaves free (all of it but `IK2_ROOM_MIB`), and the CPU computes each missing expert from host memory while the GPU runs the cached ones. They read the GGUF in Unsloth's older layout (`Old_Support/Inkling-2-Mini-UD-Q4_K_XL.gguf_file`, renamed to `models/Inkling-2-Mini-UD-Q4_K_XL.gguf`); the commands are in the [README](../README.md#start-here).
+
+The original project's 8 GB settings (a 16,384-token context, no drafter; the file of this name before the fork) were measured on a laptop with an RTX 5070 Laptop GPU (8 GB, PCIe 4.0 x8), a Ryzen 9 270 (AVX-512) and DDR5 that reads at 58 GB/s: 40 to 43 tok/s through the server on five chat prompts of 500 to 600 tokens, at a 16,384 token context. llama.cpp with its experts on the CPU gets 12.5 tok/s on the same laptop.
 
 | Setting | What it does |
 |---|---|
-| `IK2_ROOM_MIB=256` | The VRAM left free beside the cache: 256 MiB instead of 2 GiB |
+| `IK2_ROOM_MIB=512` | The VRAM left free beside the cache: 512 MiB instead of 2 GiB (the original file had 256; 512 leaves room for the desktop and a browser on a card that also drives them) |
 | `IK2_DENSE=q8` | The dense weights as the GGUF's Q8_0 blocks: half the VRAM of the FP16 copy, which leaves more room for the cache |
 | `IK2_UP_MS=5` | A copy over PCIe priced so high that the CPU computes every miss. A narrow link stalls the GPU on each copy |
 | `IK2_CPU_Q8=1` | The CPU computes the Q8_0 experts of layers 20 to 23 too. Without it, a miss there waits for an 8 MB copy |
 | `IK2_LAZY_CPU=1` | An expert still arriving from a background copy goes to the CPU, so the GPU does not wait for it |
 | `IK2_LAZY_MAX=2`, `IK2_LAZY_PER=1` | At most 2 background copies in flight and 1 started per layer visit. The cache still follows the text: 84% hits against 49% with no copies |
 
+The rest of the file is this fork's: `IK2_KV=fp8` (the KV cache in FP8) with `IK2_KV_LEND=1` (the K / V arrays' unused end lent to the expert cache), `IK2_CACHE_POLICY=schedule` (the cache's rule learnt from the routing), `IK2_DENSE4=head` (the LM head in 4 bits), `IK2_X_CACHE_BIAS=0.1` (routing that prefers the experts in VRAM, below), `IK2_SUFFIX=16` with `IK2_VERIFY_ONLY=1`, `IK2_GROUP_MMA=3` and `IK2_Q8_TILE=1` (verified copying in windows of up to 16 tokens, and the window's products on the tensor cores), and `--draft` with `IK2_DRAFT_CTX=16384` and `IK2_DRAFT_KV=fp8` (the drafter, its context limited, its cache in FP8). The file gives no `--threads` and no `--cache-gb`: the engine chooses both (below).
+
 On the cache path a plain token's attention runs the resident path's fused launches (`IK2_TOK_MERGE`, on: a looped pass's messages in one launch, the convs as the products' epilogue, the MoE combine with its conv, the loop gates from their exact 16-bit copies - the same results bit for bit, +5% at an 8k context on an RTX 4060); `IK2_TOK_MMA` (on) moves its attention to the tensor cores too (+7% at 8k, +21% at 62k on plain tokens; a rounding-level change, `0` for the scalar kernels). A long prompt's layer-major passes keep each visit's dense matrices decoded across their sub-chunks (`IK2_W16_KEEP`, on: 4-5% of the prompt's time), and the slots the prompt borrowed come back filled with the experts it picked most (`IK2_REFILL`, on). docs/SETTINGS.md has the switches and their measurements.
 
-The limits on that laptop: the CPU computes a miss at 37 to 41 GB/s of the 58 GB/s the RAM gives, and the GPU kernels of a token take about 15 ms. A longer context leaves less VRAM for the cache, so 32,768 tokens give about 36 tok/s and 65,536 about 32.
+The limits on that laptop, with the original settings: the CPU computes a miss at 37 to 41 GB/s of the 58 GB/s the RAM gives, and the GPU kernels of a token take about 15 ms. A longer context leaves less VRAM for the cache, so 32,768 tokens give about 36 tok/s and 65,536 about 32.
+
+### What this fork adds on the 8 GB path
+
+- The expert cache's rule learnt from the routing (`IK2_CACHE_POLICY=schedule`), and a cache bias that makes the router prefer the experts already in VRAM (`IK2_X_CACHE_BIAS`).
+- The KV cache in FP8, its unused end lent to the expert cache (`IK2_KV=fp8`, `IK2_KV_LEND=1`).
+- The LM head in 4 bits (`IK2_DENSE4=head`).
+- Verified copying (`IK2_SUFFIX=16`, with a second copy source from the conversation's tool results and calls) and the drafter on the cache path, with drafting switched on and off from the model's own output (tool calls and code with it, prose without).
+- Long prompts in layer-major passes that borrow cache slots, keep a visit's decoded matrices and fill the slots back with the experts the prompt picked most.
+- A plain token's attention through the fused launches and the tensor cores (`IK2_TOK_MERGE`, `IK2_TOK_MMA`).
+- Background copies chosen by how many of a call's tokens picked the expert (`IK2_LAZY_PICK`).
+- A verify window's rows routed in order, each leaning towards the experts the earlier rows picked (`IK2_X_WIN_STEER`).
+- Values the engine now measures or reads on the machine it runs on: the number of threads, an expert's copy time (when `IK2_UP_MS` is not set), the CPU lane's kernels and their L1 blocking, the idle workers' wait, and the drafting controller's step times.
+
+[SETTINGS.md](SETTINGS.md) has each switch, its default, its way back and its measurements.
+
+### Measured on one machine
+
+An RTX 4060 8 GB (PCIe 4.0 x8), an i5-12500 (6 cores, AVX2, no AVX-512) and 64 GB of DDR4. These are one machine's numbers. The fork's previous published state (commit c99ba3d with its own settings) against the current one (the settings of `ik2-mini-8gb.json`, measured with `--threads 7 --cache-gb 7` written out, which is what the engine chooses by itself on this machine); medians of one to five runs.
+
+| Workload | before | now | change |
+|---|---:|---:|---:|
+| A 4,096-token prompt, with the drafter (s) | 21.86 | 3.98 | -81.8% |
+| A 16,384-token prompt, with the drafter (s) | 87.60 | 11.87 | -86.4% |
+| A 62,158-token prompt, with the drafter (s) | 338.98 | 52.92 | -84.4% |
+| A 124,943-token prompt, with the drafter (s) | 701.32 | 163.07 | -76.7% |
+| The replay of a recorded coding session (9 requests, 6,645 tokens forced), with the drafter (tok/s) | 70.93 | 85.78 | +20.9% |
+| Generation after a 16,384-token prompt, with the drafter (tok/s) | 27.07 | 32.96 | +21.8% |
+| A request that copies a function of a file it read into an edit call (1,051 tokens forced), with the drafter (tok/s) | 104.39 | 144.48 | +38.4% |
+| The same request without the drafter (tok/s) | 68.90 | 134.52 | +95.2% |
+| A recorded edit request (982 tokens forced), copy windows, without the drafter (tok/s) | 74.06 | 86.10 | +16.3% |
+| A recorded request that writes a new program (4,448 tokens forced), copy windows, without the drafter (tok/s) | 45.18 | 51.26 | +13.5% |
+| Plain tokens at a 7,785-token context (300 forced), without the drafter or windows (tok/s) | 40.92 | 46.63 | +14.0% |
+| Plain tokens at a 62,158-token context (300 forced), without the drafter or windows (tok/s) | 30.92 | 39.60 | +28.1% |
+
+The two plain-token rows were measured with the build before its last three default changes (`IK2_SUP_ROOM`, `IK2_RNG_POS`, `IK2_X_WIN_STEER`), none of which acts on a plain token.
+
+The whole way on the same machine, each state with its own settings (d79c829 had no drafter yet):
+
+| Workload | the original project (27daec5, its 8 GB settings) | the fork at d79c829 | the fork at c99ba3d | now |
+|---|---:|---:|---:|---:|
+| The replay of the recorded coding session (tok/s) | cannot run it (no forced-token replay) | 42.87 | 70.93 | 85.78 |
+| Plain tokens at an ~8k context (tok/s) | 22.18 | 41.22 | 41.23 | 47.20 |
+| A 16,000-token prompt (s) | 86.75 | 86.50 | 86.86 | 11.74 |
+| A 62,158-token prompt (s) | cannot run it (16K context) | 338.98 | 338.98 | 53.30 |
+
+On this CPU (no AVX-512) the original project's CPU lane does not start, so its 8 GB settings run without it.
+
+### Choosing the settings on another machine
+
+The engine now chooses these itself, on the machine it runs on:
+
+- The threads: one CPU-lane worker a physical core the process may use, plus the thread that drives the GPU (7 on the 6-core i5-12500, which measured best). `--threads N` still sets it.
+- The cache's size: the free VRAM less `IK2_ROOM_MIB`. `--cache-gb` is not needed any more; on the RTX 4060 a value of 7 and no value gave the same 478 slots, and on a larger card a value only caps the cache.
+- An expert's copy time, measured at load when `IK2_UP_MS` is not set.
+- The CPU lane's kernels (AVX2 where it is there), their L1 blocking and the idle workers' wait; the drafting controller's step times; the refill after a prompt, the plain-token path, and how much a long prompt borrows from the cache and how much it keeps back.
+
+These stay in the file, with how to choose them:
+
+- `IK2_UP_MS=5` prices a copy so high that the CPU computes every miss. Keep it on a narrow link (x8, or PCIe 3.0): on the RTX 4060 (PCIe 4.0 x8) urgent copies in a window cost the GPU as much as they save the CPU lane (0.6 ms measured the same as 5, 0.4 ms 2.8% slower). On a x16 link try leaving it out (the measured copy time) and compare a recorded session's replay.
+- `IK2_LAZY_MAX=2`, `IK2_LAZY_PER=1`: the background copies in flight and the copies started a layer visit. On the x8 link each copy in flight slowed the next visit's attention; on a x16 link try 0 (no limit) against these with a session replay.
+- `IK2_ROOM_MIB=512`: the VRAM left after the cache for other programs and late allocations. Keep 512 or more on a card that also drives the desktop; 256 is enough on a card with no display.
+- `--chunk 512`: a prompt's sub-chunk, and with it the size of the work areas. 512 keeps them small on 8 GB; on 16 GB 1024 to 2048 may shorten prompts (measure a 16k prompt).
+- `IK2_X_CACHE_BIAS=0.1`: speed against exactness, below.
+- `--draft`, `IK2_DRAFT_CTX=16384`, `IK2_DRAFT_KV=fp8`: the drafter (the default setting is the one with it). On a larger card the drafter's whole context (`IK2_DRAFT_CTX` left out) costs about 0.5 GB more and gives slightly better drafts at long contexts.
+- The CUDA architecture is a build choice, not a setting: 86 for an RTX 30 card, 89 for an RTX 40, 120 for an RTX 50, `"86;89"` for both of the first two (no slower on the RTX 4060). Without `CMAKE_CUDA_ARCHITECTURES` the build targets 120, which does not run on an older card. `tools/local-optimization/build.sh` takes it from `IK2_CUDA_ARCH` (default `native`: only the build machine's kind of card).
+
+### Not run on other hardware
+
+All of the above was measured on the one machine named above. Not run:
+
+- An RTX 30 card (sm_86). An `"86;89"` build compiles and runs its sm_89 code on the RTX 4060 at the same speed; on sm_86 itself nothing has run. There the FP8 conversions of the KV cache and of the tensor-core attention are done in software (from reading the code; not measured).
+- A CPU with AVX-512: the AVX2 kernels are the default there too, and `IK2_CPU_ISA=avx512` has not been compared with them on such a CPU.
+- A card with more than 8 GB: how much a long prompt borrows (`IK2_SUP_LEND`), the cache without `--cache-gb`, a longer `--chunk`, and the fallback from the resident path to the cache path are checked by reading the code only.
+- 32 GB of RAM: the experts take 14.7 GiB of pinned memory, and about 17 to 19 GiB in use is expected (an estimate).
+- A PCIe 3.0 link, a CPU without WAITPKG (before Alder Lake), a CPU with a 32 KB L1D, or one with 4 cores: the copy time, the idle wait, the L1 blocking and the thread count are chosen for them as described, but they have not run there (the idle wait without WAITPKG was emulated on this CPU).
+
+### Speed against exactness
+
+Two switches change which experts the model routes to, and so its output beyond rounding:
+
+- `IK2_X_CACHE_BIAS=0.1` (in the file) makes the router prefer the experts in VRAM. `"IK2_X_CACHE_BIAS": "0"` (or leaving the line out) turns it off. Measured without the drafter, on forced tokens with copy windows, before the window steering was on by default: the recorded edit request 82.64 -> 62.10 tok/s, the request that writes a new program 50.96 -> 42.53, Hungarian prose 47.54 -> 40.28. The KL against the deterministic mode falls with it from 0.0011 to 0.0003 on the edit request, from 0.0093 to 0.0043 on the new program and from 0.0297 to 0.0076 on prose.
+- `IK2_X_WIN_STEER` (the engine's default on the cache path is 0.1; the file does not set it) leans a verify window's rows towards the experts its earlier rows picked. `"IK2_X_WIN_STEER": "0"` in `env` turns it off. Turned off, with the cache bias 0.1: the coding session's replay with a recorded schedule 80.13 -> 74.93 tok/s, its adaptive replay with the drafter 85.73 -> 78.50, the request that copies a function into an edit call, with the drafter, 143.41 -> 129.54, generation after a 16k prompt with the drafter 32.98 -> 29.92. Its KL against the deterministic mode stayed within the spread of runs without it (on the edit request 0.0011 with it, 0.0012 without).
 
 ## How it works
 

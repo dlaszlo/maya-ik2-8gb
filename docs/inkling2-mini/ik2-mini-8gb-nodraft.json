@@ -1,0 +1,37 @@
+{
+ "exe": "build/maya-ik2",
+ "args": [
+  "--model",
+  "models/Inkling-2-Mini-UD-Q4_K_XL.gguf",
+  "--max-context",
+  "131072",
+  "--chunk",
+  "512"
+ ],
+ "env": {
+  "IK2_CPU": "1",
+  "IK2_UP_MS": "5",
+  "IK2_CPU_Q8": "1",
+  "IK2_LAZY_CPU": "1",
+  "IK2_LAZY_MAX": "2",
+  "IK2_LAZY_PER": "1",
+  "IK2_DENSE": "q8",
+  "IK2_ROOM_MIB": "512",
+  "IK2_GATE_TILE": "64",
+  "IK2_GATE_BF16": "1",
+  "IK2_Q8_UNROLL": "1",
+  "IK2_BATCH_PREFILL": "1",
+  "IK2_KV": "fp8",
+  "IK2_KV_LEND": "1",
+  "IK2_CACHE_POLICY": "schedule",
+  "IK2_DENSE4": "head",
+  "IK2_X_CACHE_BIAS": "0.1",
+  "IK2_SUFFIX": "16",
+  "IK2_VERIFY_ONLY": "1",
+  "IK2_GROUP_MMA": "3",
+  "IK2_Q8_TILE": "1"
+ },
+ "tokenizer": "ik2/tokenizer",
+ "model_name": "inkling-2-mini",
+ "reasoning_effort": "low"
+}

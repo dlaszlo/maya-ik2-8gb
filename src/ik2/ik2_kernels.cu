@@ -1698,6 +1698,58 @@ __global__ void route_warp_kernel(const float* logits, const float* bias, int T,
     }
 }
 
+// IK2_X_WIN_STEER (a verify window's rows routed in order, one warp): row t's scores get +beta on the experts the
+// rows before it picked - a row leans towards the experts the window already needs, never towards later (possibly
+// rejected) rows'.  The weights are route_warp_kernel's (the sigmoid of the picks' own logits).  E <= 512.
+__global__ void route_steer_kernel(const float* logits, const float* bias, int T, int E, int K, float scale, float beta,
+                                   int* top, float* w) {
+    const int lane = threadIdx.x;   // 32 threads
+    unsigned used[16] = {};         // (bit 0: expert lane + m * 32 picked by an earlier row)
+    for (int t = 0; t < T; ++t) {
+        const float* l = logits + (size_t) t * E;
+        float val[16];
+#pragma unroll
+        for (int m = 0; m < 16; ++m) {
+            const int e = lane + m * 32;
+            val[m] = (e < E) ? (1.0f / (1.0f + expf(-__ldg(l + e))) + __ldg(bias + e) + (used[m] ? beta : 0.0f))
+                             : -INFINITY;
+        }
+        int ch[kRouteMax];
+        for (int k = 0; k < K; ++k) {
+            float best = -INFINITY;
+            int idx = 0x7fffffff;
+#pragma unroll
+            for (int m = 0; m < 16; ++m) {
+                const int e = lane + m * 32;
+                if (val[m] > best || (val[m] == best && e < idx)) best = val[m], idx = e;
+            }
+#pragma unroll
+            for (int o = 16; o > 0; o >>= 1) {
+                const float ob = __shfl_xor_sync(0xffffffffu, best, o);
+                const int oi = __shfl_xor_sync(0xffffffffu, idx, o);
+                if (ob > best || (ob == best && oi < idx)) best = ob, idx = oi;
+            }
+            ch[k] = idx;
+            if (idx < E && (idx & 31) == lane) val[idx >> 5] = -INFINITY, used[idx >> 5] = 1;
+        }
+        if (lane == 0) {
+            for (int a = 1; a < K; ++a) {   // ascending expert order
+                const int x = ch[a];
+                int c = a - 1;
+                for (; c >= 0 && ch[c] > x; --c) ch[c + 1] = ch[c];
+                ch[c + 1] = x;
+            }
+            float sc[kRouteMax], sum = 0.0f;
+            for (int k = 0; k < K; ++k) sum += (sc[k] = 1.0f / (1.0f + expf(-__ldg(l + ch[k]))));
+            for (int k = 0; k < K; ++k) {
+                top[(size_t) t * K + k] = ch[k];
+                w[(size_t) t * K + k] = sc[k] / (sum + 1e-20f) * scale;
+            }
+        }
+        __syncwarp();
+    }
+}
+
 // a block a token: the scores in shared memory, then K rounds of the block's argmax (ties: the lower expert)
 __global__ void route_kernel(const float* logits, const float* bias, int T, int E, int K, float scale, int* top,
                              float* w) {
@@ -5704,6 +5756,16 @@ void gate_mul_f16(float* o, const float* g, size_t n, uint16_t* o16, bool write_
     check("gate_mul_f16");
 }
 
+void route_steer(const float* logits, const float* bias, int T, int E, int K, float scale, float beta, int* top,
+                 float* w, cudaStream_t s) {
+    if (T <= 0) return;
+    if (K < 1 || K > kRouteMax || E > 512) {
+        std::fprintf(stderr, "ik2::k::route_steer: K %d, E %d\n", K, E);
+        std::abort();
+    }
+    route_steer_kernel<<<1, 32, 0, s>>>(logits, bias, T, E, K, scale, beta, top, w);
+    check("route_steer");
+}
 void route(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
            cudaStream_t s) {
     if (T <= 0) return;

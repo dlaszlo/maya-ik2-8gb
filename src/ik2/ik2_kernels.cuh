@@ -111,6 +111,10 @@ void gate_mul_f16(float* o, const float* g, size_t n, uint16_t* o16, bool write_
 
 /// The router over logits [T][E]: sc = sigmoid; the K largest of sc + bias (ties: the lower expert) -> top [T][K] in
 /// ascending expert order, w [T][K] = sc / (sum of the chosen + 1e-20) * scale.
+// IK2_X_WIN_STEER: route's choice for a verify window's T rows in order, row t's scores + beta on the experts the rows
+// before it picked (one warp; E <= 512)
+void route_steer(const float* logits, const float* bias, int T, int E, int K, float scale, float beta, int* top,
+                 float* w, cudaStream_t s);
 void route(const float* logits, const float* bias, int T, int E, int K, float scale, int* top, float* w,
            cudaStream_t s);
 

@@ -2939,6 +2939,53 @@ void run_token_attn(const Model& M, Layer& Ly, int l, int pos0, const float* h_i
 // copied in before the layer's routing is known: while the previous layer's experts and this layer's attention run.
 // The copy stream then has no idle gap between layers. Slots are taken at the current tick, which keeps the previous
 // layer's slots (still being computed) from being evicted; only done when the pool holds both layers with room.
+// IK2_STEER_CHECK=1 (a test of IK2_X_WIN_STEER's rollback): each steered window's routing is done again with the rows
+// from a split on replaced (their scores reversed: other experts picked), and the rows before the split must route
+// exactly as they did: the kernel reads no later row (a window's rejected proposals are always a suffix).  It does not
+// repeat the forward: through the cache's state (IK2_X_CACHE_BIAS's mask) a rejected row can still change a kept row's
+// routing at a later layer - this checks the kernel only.
+// Every split 1..T-1 of every window; the count goes to stderr at exit.
+struct SteerCheck {
+    long long windows = 0, rows = 0, differ = 0;
+    ~SteerCheck() {
+        if (windows) std::fprintf(stderr, "IK2_STEER_CHECK: %lld windows, %lld kept rows compared, %lld routed otherwise\n",
+                                  windows, rows, differ);
+    }
+};
+static SteerCheck g_steer_check;
+static void steer_check(const float* rlog, const float* bias, int T, int E, int K, float scale, float beta, const int* top,
+                        const float* w) {
+    static float* d_log = nullptr; static int* d_top = nullptr; static float* d_w = nullptr;
+    if (!d_log) {
+        CU(cudaMalloc(&d_log, (size_t) 64 * 512 * 4)); CU(cudaMalloc(&d_top, (size_t) 64 * 64 * 4));
+        CU(cudaMalloc(&d_w, (size_t) 64 * 64 * 4));
+    }
+    if (T > 64 || K > 64) return;
+    std::vector<float> lh((size_t) T * E), ph((size_t) T * E);
+    std::vector<int> t0((size_t) T * K), t1((size_t) T * K);
+    std::vector<float> w0((size_t) T * K), w1((size_t) T * K);
+    CU(cudaMemcpyAsync(lh.data(), rlog, lh.size() * 4, cudaMemcpyDeviceToHost, g_s));
+    CU(cudaMemcpyAsync(t0.data(), top, t0.size() * 4, cudaMemcpyDeviceToHost, g_s));
+    CU(cudaMemcpyAsync(w0.data(), w, w0.size() * 4, cudaMemcpyDeviceToHost, g_s));
+    CU(cudaStreamSynchronize(g_s));
+    ++g_steer_check.windows;
+    for (int sp = 1; sp < T; ++sp) {
+        ph = lh;
+        for (int t = sp; t < T; ++t)
+            for (int e = 0; e < E; ++e) ph[(size_t) t * E + e] = lh[(size_t) t * E + (E - 1 - e)];
+        CU(cudaMemcpyAsync(d_log, ph.data(), ph.size() * 4, cudaMemcpyHostToDevice, g_s));
+        k::route_steer(d_log, bias, T, E, K, scale, beta, d_top, d_w, g_s);
+        CU(cudaMemcpyAsync(t1.data(), d_top, t1.size() * 4, cudaMemcpyDeviceToHost, g_s));
+        CU(cudaMemcpyAsync(w1.data(), d_w, w1.size() * 4, cudaMemcpyDeviceToHost, g_s));
+        CU(cudaStreamSynchronize(g_s));
+        for (int t = 0; t < sp; ++t) {
+            ++g_steer_check.rows;
+            if (std::memcmp(&t0[(size_t) t * K], &t1[(size_t) t * K], (size_t) K * 4) ||
+                std::memcmp(&w0[(size_t) t * K], &w1[(size_t) t * K], (size_t) K * 4)) ++g_steer_check.differ;
+        }
+    }
+}
+
 // IK2_SUP_ROOM=1: a layer-major prompt keeps one layer's slots (and the 64 or 80 of margin) out of what it lends,
 // not two; the next layer's prefetch takes what is left of the pool, its likeliest experts first (0: the prefetch
 // only with room for a whole layer, two layers kept - a long context on a small card then lends next to nothing)
@@ -5108,7 +5155,29 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             CU(cudaMemcpyAsync(bd, tmp_b, (size_t) c.E * 4, cudaMemcpyHostToDevice, g_s));
             route_bias = bd;
         }
-        k::route(W.rlog, route_bias, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+        // (IK2_X_WIN_STEER=beta: a verify window's rows routed in order, each leaning by beta towards the experts the
+        //  rows before it picked - never towards a later row's)
+        //  On by default (0.1) on the cache path only - round 3: faster on every task 1 workload with windows, the
+        //  deviation on code and prose within the runs' spread; set, it applies wherever windows run (the resident
+        //  path's too); IK2_X_WIN_STEER=0: the plain router as before)
+        static const float win_steer_env = getenv("IK2_X_WIN_STEER") ? (float) std::atof(getenv("IK2_X_WIN_STEER")) : -1.0f;
+        const float win_steer = win_steer_env >= 0 ? win_steer_env : g_fast ? 0.0f : 0.1f;
+        if (win_steer > 0 && g_rec && T > 1 && c.E <= 512) {
+            k::route_steer(W.rlog, route_bias, T, c.E, c.K, c.route_scale, win_steer, rtop, rw, g_s);
+            if (getenv("IK2_STEER_CHECK")) steer_check(W.rlog, route_bias, T, c.E, c.K, c.route_scale, win_steer, rtop, rw);
+        } else
+            k::route(W.rlog, route_bias, T, c.E, c.K, c.route_scale, rtop, rw, g_s);
+        if (g_rec && T > 1 && getenv("IK2_ROUTER_LOG")) {   // (a measurement: a verify window's router scores, for
+                                                            //  simulating routing rules off the card - int32 layer, T, E,
+                                                            //  then the bias the routing added [E] and the logits [T][E])
+            static FILE* rf = std::fopen(getenv("IK2_ROUTER_LOG"), "wb");
+            std::vector<float> bh(c.E), lh((size_t) T * c.E);
+            CU(cudaMemcpyAsync(bh.data(), route_bias, (size_t) c.E * 4, cudaMemcpyDeviceToHost, g_s));
+            CU(cudaMemcpyAsync(lh.data(), W.rlog, (size_t) T * c.E * 4, cudaMemcpyDeviceToHost, g_s));
+            CU(cudaStreamSynchronize(g_s));
+            const int hdr[3] = {l, T, c.E};
+            if (rf) std::fwrite(hdr, 4, 3, rf), std::fwrite(bh.data(), 4, c.E, rf), std::fwrite(lh.data(), 4, lh.size(), rf);
+        }
         CU(cudaMemcpyAsync(W.route_h, W.route_d, (size_t) S * 8, cudaMemcpyDeviceToHost, g_s));
         // (Q8_0 experts too with IK2_CPU_Q8=1: the last layers of unsloth's UD-Q4_K_XL)
         const bool lane_q8 = g_cpu_q8 && Ly.ty[0] == k::kQ8_0 && Ly.ty[1] == k::kQ8_0 && Ly.ty[2] == k::kQ8_0;

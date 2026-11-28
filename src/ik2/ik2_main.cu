@@ -6006,6 +6006,22 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
     bs.pool = -1;
 }
 
+// IK2_REFILL=1's ranking, set up for the model's visits (at the cache's setup, or when a resident attempt fell back)
+void refill_setup(const Model& M, float alpha) {
+    const Config& c = M.c;
+    std::vector<int> visits;
+    for (const auto& v : M.V) visits.push_back(v.l);
+    g_refill_rank.init(visits, c.n_layer, c.E, c.K);
+    g_refill_rank.alpha = alpha;
+    g_refill_rank.enabled = true;
+    g_refill_rank0 = g_refill_rank;
+    g_refill_carry = getenv("IK2_REFILL_CARRY") && std::atoi(getenv("IK2_REFILL_CARRY"));
+    g_refill_order = getenv("IK2_REFILL_ORDER") ? std::atoi(getenv("IK2_REFILL_ORDER")) : 0;
+    g_refill_nvis.assign(c.n_layer, 0);
+    for (int l : visits) ++g_refill_nvis[l];
+    g_refill_pend.assign(c.n_layer, {});
+}
+
 // Sweeps each layer once across up to W.T_sup tokens (sub-chunked attention for KV/attention scratch, then one combined MoE pass).
 // IK2_REFILL: the cache's free slots (the ones a prompt's scratch was lent, given back empty) filled in one go - with
 // the experts not in VRAM that the prompt's last pass picked most (1: the policy's rate ranks them, so the prompt's
@@ -7628,7 +7644,7 @@ int main(int argc, char** argv) {
     g_rng_pos = getenv("IK2_RNG_POS") ? std::atoi(getenv("IK2_RNG_POS")) != 0 : !g_fast_want;
     g_sample_tail = getenv("IK2_SAMPLE_TAIL") && std::atoi(getenv("IK2_SAMPLE_TAIL"));
     g_w16k_on = getenv("IK2_W16_KEEP") ? std::atoi(getenv("IK2_W16_KEEP")) != 0 : !g_fast_want;   // (on unless set)
-    if (g_w16k_on && g_dense_q8)   // (the largest layer's planar matrices: what a visit's sub-chunks decode)
+    if (g_dense_q8)   // (the largest layer's planar matrices: what a visit's sub-chunks decode)
         for (const Layer& Ly : M.L) {
             size_t v = 0;
             for (const Mat* m : {&Ly.wqkvrg, &Ly.wqrg, &Ly.wk_dyn, &Ly.wv_dyn, &Ly.wq, &Ly.wk, &Ly.wv, &Ly.wr, &Ly.wgate,
@@ -7815,19 +7831,7 @@ int main(int argc, char** argv) {
     if (d == 0) {   // (the slots a prompt's scratch was lent; IK2_REFILL=1 unless set, on the cache path)
         const char* rf = getenv("IK2_REFILL");
         g_refill = rf ? std::clamp(std::atoi(rf), 0, 2) : g_fast_want ? 0 : 1;
-        if (g_refill == 1) {
-            std::vector<int> visits;
-            for (const auto& v : M.V) visits.push_back(v.l);
-            g_refill_rank.init(visits, c.n_layer, c.E, c.K);
-            g_refill_rank.alpha = EC.schedule.alpha;
-            g_refill_rank.enabled = true;
-            g_refill_rank0 = g_refill_rank;
-            g_refill_carry = getenv("IK2_REFILL_CARRY") && std::atoi(getenv("IK2_REFILL_CARRY"));
-            g_refill_order = getenv("IK2_REFILL_ORDER") ? std::atoi(getenv("IK2_REFILL_ORDER")) : 0;
-            g_refill_nvis.assign(c.n_layer, 0);
-            for (int l : visits) ++g_refill_nvis[l];
-            g_refill_pend.assign(c.n_layer, {});
-        }
+        if (g_refill == 1) refill_setup(M, EC.schedule.alpha);
     }
     if (d == 0 && g_up_auto && g_pool && !EC.pools.empty()) {   // (IK2_UP_MS=auto: layer 0's experts copied into its pool's first
                                                        //  slot - none is in use yet - and timed; the median of 8)
@@ -8008,6 +8012,26 @@ int main(int argc, char** argv) {
         const size_t reserve =
             (size_t)(getenv("IK2_HEADROOM_MIB") ? std::max(0, atoi(getenv("IK2_HEADROOM_MIB"))) : 1536) << 20;
         g_kv_room = remaining > reserve ? remaining - reserve : 0;
+    }
+    // (the resident path asked for, the cache path running - the VRAM left after the dense weights said no: the
+    //  defaults chosen at load from the request, g_fast_want, are the resident path's; the switches not set take the
+    //  cache path's now)
+    if (g_fast_want && !g_fast) {
+        std::string set;
+        if (!getenv("IK2_SUFFIX_ALT")) g_suffix_alt = true, set += " IK2_SUFFIX_ALT=1";
+        if (g_dense_q8 && !g_tok_merge_set) g_tok_merge = 31, g_tok_on = true, set += " IK2_TOK_MERGE=31";
+        // (the tensor-core attention's partials live in W.lg, sized at load: only where they fit)
+        if (g_dense_q8 && !g_tok_mma_set && !(g_tok_merge_set && g_tok_merge == 0) &&
+            dev_work(0).lg_cap >= k::attn_decode_mma_scratch(c.H, g_mma_split))
+            g_tok_mma = 1, g_tok_on = true, set += " IK2_TOK_MMA=1";
+        if (!getenv("IK2_W16_KEEP")) g_w16k_on = true, set += " IK2_W16_KEEP=1";
+        if (!getenv("IK2_RNG_POS")) g_rng_pos = true, set += " IK2_RNG_POS=1";
+        // (IK2_SUP_ROOM too, for the passes' reserve - but the work areas were sized for the resident path, with no
+        //  layer-major prompt passes (W.T_sup 0): the prompts run in chunks here whatever it says; a known limit)
+        if (!getenv("IK2_SUP_ROOM")) g_sup_room = true, set += " IK2_SUP_ROOM=1";
+        if (!getenv("IK2_REFILL") && g_refill == 0)
+            g_refill = 1, refill_setup(M, dev_cache(0).schedule.alpha), set += " IK2_REFILL=1";
+        if (!set.empty()) note("the cache path after all: its defaults" + set);
     }
     if (g_tok_on) {   // (the token path: the layers that qualify, from their shapes; any other runs run_layer_attn)
         g_tok_ok.assign(c.n_layer, 0);

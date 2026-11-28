@@ -509,6 +509,10 @@ bool g_group = true;   // IK2_GROUP=0: 2 .. 8 tokens' experts a slot at a time, 
 bool g_group_exp = true, g_group_attn = true;   // (IK2_GROUP=1: the experts grouped only, 2: the attention only)
 int g_attn_multi_max = 1;   // IK2_ATTN_MULTI=N (1 .. 16): a verify window of up to N tokens on attn_multi, a longer one on the
                             // flash path (measured, rec4: the flash path is ahead from 3 tokens on - 8: 9 ms a window - and even at 2)
+// The attention runs on the split and flash kernels only (IK2_FLASH and IK2_RELB on, D = 128; set at load): no call
+// keeps a query x context score matrix or an FP16 copy of the KV, so on the cache path W.lg holds the kernels'
+// partials (attn_scratch_floats) and no more.
+bool g_attn_flash_only = false;
 FILE* g_trace = nullptr;   // IK2_TRACE=FILE: each layer's picks, records of int32 (layer, T, K, T x K experts)
 struct Prof {
     double attn = 0, route = 0, upload = 0, experts = 0, rest = 0;
@@ -1773,6 +1777,7 @@ struct Work {
     int relb_ext = 0;
     uint16_t* lg16 = nullptr;   // the prefill attention's probabilities (FP16, lg_cap of them; aliases gu32)
     size_t gu32_bytes = 0;   // (gu32's size: a lent scratch only replaces it when it needs more)
+    size_t gu32_cap = 0;     // (the bytes gu32 points at now: gu32_bytes, or a lent scratch's)
     int T_host = 0;          // tokens the pinned host staging (pos_h, route_h, gidx_h, ..) holds
     std::vector<int> cnt, start, fill, hit_exps, miss_exps;
     std::vector<uint8_t*> slot_ptrs;
@@ -2052,6 +2057,30 @@ void cov_write() {
         }
 }
 
+// The attention scratch (W.lg, floats) run_layer_attn's kernels take for T queries over at most nk keys when they are
+// the split and flash ones (g_attn_flash_only): a token's split partials (attn_decode), a few tokens' (attn_multi, a
+// verify window - rec - as g_rec), or one kRelbRows step's flash splits; a head's partial is its D sums, max and sum
+size_t attn_scratch_floats(const Config& c, int T, int nk, bool rec, int n_sm) {
+    const size_t part = (size_t) c.H * (c.D + 2);
+    const int P = std::min(128, std::max(1, (nk + 63) / 64));
+    if (T == 1) return P > 1 ? (size_t) P * part : 0;
+    if (T <= (rec ? g_attn_multi_max : 8) && g_group && g_group_attn) return (size_t) T * P * part;
+    const int Tq = std::min(T, Work::kRelbRows);
+    return (size_t) k::attn_flash_splits(Tq, c.H, nk, n_sm) * Tq * part;
+}
+// the floats a token's fused q / k / v (/ r / gate) projections take in W.qkv (gu32), as the work buffers are sized
+size_t qkv_floats(const Config& c) {
+    const size_t HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D, HR = (size_t) c.H * c.d_rel;
+    return std::max(2 * HD + 2 * KD + HR + c.H, (2 * HD + HR + c.H) + 2 * (KD + (size_t) c.KV * 4));
+}
+// the most of it any call of up to Work::kRelbRows queries a step over up to ctx keys takes
+size_t attn_scratch_most(const Config& c, int ctx, int n_sm) {
+    size_t most = 0;
+    for (int rec = 0; rec < 2; ++rec)
+        for (int T = 1; T <= Work::kRelbRows; ++T) most = std::max(most, attn_scratch_floats(c, T, ctx, rec, n_sm));
+    return most;
+}
+
 // One layer's attention + post-attention conv + residual into r_out ([T][C]).
 // h_in ([T][C]) is unmodified and acts as the residual input; when l % c.block == 0, it is saved to blk(nb).
 // msg: a looped core's later pass - the layer's messages [4][T][C] (q's, k's, v's, the MoE's), which gate its q, k and
@@ -2063,6 +2092,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     const size_t TC = (size_t) T * C;
     auto blk = [&](int i) { return W.blocks + ((size_t) i * W.blk_ld + blk_off) * C; };
 
+    if ((size_t) T * qkv_floats(c) * 4 > W.gu32_cap) die("a layer's projections overrun gu32 (W.qkv)");
     const bool need_x32 = g_dense_q8 && T == 1;
     const uint16_t* xk16 = W.x16;
     const uint16_t* xv16 = W.x16;
@@ -2241,7 +2271,14 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     const float one = 1.0f, zero = 0.0f;
     const float qk_scale = 1.0f / std::sqrt((float) c.D);
     const int attn_kv_cap = Ly.sliding ? Ly.kv_cap : 0;
+    // (the split kernels' partials have to fit in W.lg: a smaller scratch would change their splits, or overrun it)
+    auto lg_fits = [&](size_t need, const char* what) {
+        if (need > W.lg_cap)
+            die(std::string("the attention scratch: ") + what + " takes " + std::to_string(need) + " floats, W.lg holds " +
+                std::to_string(W.lg_cap));
+    };
     if (T == 1) {
+        lg_fits(attn_scratch_floats(c, 1, nk, g_rec, 0), "a token");
         if (g_kv_fp8) {
             k::attn_decode_fp8(q_p, r_p, sink_p, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, k0, nk, pos0,
                                qk_scale * k_inv, v_inv, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s,
@@ -2251,6 +2288,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                                Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s, Ly.page_table);
         }
     } else if (T <= (g_rec ? g_attn_multi_max : 8) && g_group && g_group_attn) {
+        lg_fits(attn_scratch_floats(c, T, nk, g_rec, 0), "a few tokens");
         if (g_kv_fp8) {
             k::attn_multi_fp8(q_p, r_p, sink_p, Ly.kc8, Ly.vc8, attn_kv_cap, T, c.H, c.KV, k0, nk, pos0,
                               qk_scale * k_inv, v_inv, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s,
@@ -2287,6 +2325,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
                                 CUDA_R_32F, extent, CUBLAS_COMPUTE_32F_PEDANTIC, CUBLAS_GEMM_DEFAULT));
                 const int k_lo = Ly.sliding ? std::max(0, pos0 + ts - c.window + 1) : 0;
                 const int ns = k::attn_flash_splits(Tq, c.H, pos0 + ts + Tq - k_lo, g_n_sm);
+                lg_fits((size_t) ns * Tq * c.H * (c.D + 2), "the flash kernel's splits");
                 if (g_kv_fp8)
                     k::attn_flash_fp8(W.x16 + (size_t) ts * HD, HD, Ly.kc8, Ly.vc8, attn_kv_cap, c.H, c.KV, c.D, Tq,
                                       pos0 + ts, qk_scale * k_inv, v_inv, W.relb, extent, window,
@@ -2306,6 +2345,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             const int nk_s = pos0 + ts + Tq - k0_s;
             const long long qn = (long long) Tq * nk_s;
             if (g_kv_fp8) {
+                if (!W.kv_k16) die("the attention through logits in memory without its FP16 KV buffers");
                 for (int k_off = 0; k_off < nk_s; k_off += W.kv_tmp_cap) {
                     const int nk_c = std::min(W.kv_tmp_cap, nk_s - k_off);
                     k::unpack_kv_fp8_to_f16(Ly.kc8, Ly.vc8, attn_kv_cap, k0_s + k_off, nk_c, KD, k_inv, v_inv, W.kv_k16,
@@ -2582,6 +2622,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
         // depend on the cache. Only [T][C] of scratch: no [T * K][C] copies of the inputs or the outputs.
         auto run_exp = [&](int e) {
             const int cnt_e = W.cnt[e], st_e = W.start[e];
+            if ((size_t) cnt_e * 2 * F * 4 > X.gu32_cap) die("an expert's gate / up rows overrun gu32");
             gather_f16_16_kernel<<<cnt_e, 256, 0, g_s>>>(xin, X.gidx + st_e, cnt_e, C, X.ex16);
             gate_up_product(e, X.ex16, X.gu32);
             k::swiglu_cap_f32(X.gu32, cnt_e, F, X.sg + st_e, X.su + st_e, c.gate_cap, c.up_cap, X.h16, g_s);
@@ -4833,7 +4874,7 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
         W->h = h, W->r = r, W->tmp = tmp, W->blocks = blocks, W->xq16_sup = xq, W->pos = pos, W->rlog = rlog;
         W->route_d = route, W->ex16 = ex16, W->h16 = h16, W->y32 = y32;
         W->sg = sg, W->su = su, W->wt = wt, W->wtr = wtr, W->gidx = gidx, W->inv = inv;
-        if (new_gu) W->gu32 = gu32, W->qkv = gu32, W->lg16 = (uint16_t*) gu32;
+        if (new_gu) W->gu32 = gu32, W->qkv = gu32, W->lg16 = (uint16_t*) gu32, W->gu32_cap = (size_t) T * 2 * F * 4;
         if (new_lg) W->lg = lg, W->lg16 = lg16, W->lg_cap = lg_want;
         if (n_bank) W->lp_pre = lp_pre, W->lp_bank = lp_bank;
         if (taps) g_taps = taps, g_taps_ld = T;
@@ -4849,7 +4890,8 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     const Config& c = M.c;
     // the attention's scratch for 256 queries against the whole context: few, large GEMMs (the default ~400 MB left
     // room for only ~20 queries a step at 100k tokens) - also lent for a short prompt at the end of a long context
-    size_t lg_want = (g_flash && !g_kv_fp8 && c.D == 128) ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
+    // (the split and flash kernels - FP8 or FP16 KV - take W.lg's partials, which do not grow with the context)
+    size_t lg_want = g_attn_flash_only ? 0 : (size_t) c.H * 256 * (size_t) ctx_end;
     bool long_ctx = lg_want > W.lg_cap;
     if (n <= W.T_sup && !long_ctx) return W.T_sup;
     // The pool that can lend the most.  prefetch_layer still needs two layers' slots live in it through the prompt:
@@ -4916,6 +4958,7 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
     CU(cudaStreamSynchronize(g_cs));
     CU(cudaStreamSynchronize(g_s));
     W.h = bs.h, W.r = bs.r, W.tmp = bs.tmp, W.blocks = bs.blocks, W.gu32 = bs.gu32, W.qkv = bs.qkv, W.y32 = bs.y32;
+    W.gu32_cap = W.gu32_bytes;
     W.sg = bs.sg, W.su = bs.su, W.wt = bs.wt, W.wtr = bs.wtr, W.rlog = bs.rlog, W.xq16_sup = bs.xq16_sup;
     W.ex16 = bs.ex16, W.h16 = bs.h16, W.pos = bs.pos, W.route_d = bs.route_d, W.gidx = bs.gidx, W.inv = bs.inv;
     W.blk_ld = bs.blk_ld, W.T_sup = bs.T_sup;
@@ -6362,7 +6405,21 @@ int main(int argc, char** argv) {
         work_alloc<float>(2 * Tm * c.KV * 4); // (a full layer's dynamic taps: k's, and on the resident path v's beside)
     W.lg_cap = std::max((size_t) 8 * c.H * (size_t) ctx + (size_t) 16 * c.H * 128 * 130, (size_t) 64 << 20);
     const bool flash_only = g_flash && c.D == 128 && (!getenv("IK2_RELB") || atoi(getenv("IK2_RELB")));
+    g_attn_flash_only = flash_only;
+    // The cache path with the flash kernels only: W.lg as large as their partials get (the most splits the SM count
+    // asks for, of the GPUs' largest), no FP16 KV, and gu32 without the score matrix's FP16 copy - the rest of the
+    // VRAM is the expert cache's.  (IK2_WORK_FIT=0: the sizes of the path through logits in memory, for comparison)
+    const bool fit = flash_only && !g_fast_want && !(getenv("IK2_WORK_FIT") && !atoi(getenv("IK2_WORK_FIT")));
     if (flash_only && g_fast_want) W.lg_cap = std::max((size_t)64 << 20, (size_t)8 * c.H * 128 * 130);
+    if (fit) {
+        int n_sm = 0;
+        for (int g = 0; g < n_gpu; ++g) {
+            int n = 0;
+            CU(cudaDeviceGetAttribute(&n, cudaDevAttrMultiProcessorCount, g));
+            n_sm = std::max(n_sm, n);
+        }
+        W.lg_cap = attn_scratch_most(c, ctx, n_sm);
+    }
     W.lg = work_alloc<float>(W.lg_cap, 72ULL << 20);
     W.blocks = work_alloc<float>((size_t)(c.n_layer / c.block + 1) * T_buf * C);
     W.x16 = work_alloc<uint16_t>(Tm * std::max(C, HD)), W.xk16 = work_alloc<uint16_t>(Tm * C),
@@ -6372,7 +6429,7 @@ int main(int argc, char** argv) {
         W.relb_ext = std::max(c.extent, c.extent_swa);
         W.relb = work_alloc<float>((size_t)Work::kRelbRows * c.H * W.relb_ext);
     }
-    if (g_kv_fp8 && !(flash_only && g_fast_want)) {
+    if (g_kv_fp8 && !(flash_only && (g_fast_want || fit))) {
         W.kv_tmp_cap = std::min(ctx, 32768);
         W.kv_k16 = work_alloc<uint16_t>((size_t)W.kv_tmp_cap * KD);
         W.kv_v16 = work_alloc<uint16_t>((size_t)W.kv_tmp_cap * KD);
@@ -6382,11 +6439,16 @@ int main(int argc, char** argv) {
     W.ex16 = work_alloc<uint16_t>(T_buf * C),
     W.w16 = work_alloc<uint16_t>((size_t)2 * c.F * C); // (one expert's tokens)
     W.h16 = work_alloc<uint16_t>(std::max<size_t>(kTokSlots, T_buf) * c.F);   // (the token path: kTokSlots picks)
-    W.gu32_bytes = 4 * std::max({S8 * 2 * (size_t) c.F,
-                  Tm * std::max<size_t>(2 * HD + 2 * KD + (size_t) c.H * c.d_rel + c.H,
-                                        (2 * HD + (size_t) c.H * c.d_rel + c.H) + 2 * (KD + (size_t) c.KV * 4)),
-                  T_buf * 2 * (size_t) c.F, (W.lg_cap + 1) / 2});
+    // (the fitted cache path: a chunk's projections or a pass's gate / up rows of one expert; the S8 rows are the
+    //  resident path's batched prompt experts, the lg_cap / 2 the FP16 probabilities of the attention through logits)
+    W.gu32_bytes = fit ? 4 * std::max(Tm * qkv_floats(c), T_buf * 2 * (size_t) c.F)
+                       : 4 * std::max({S8 * 2 * (size_t) c.F, Tm * qkv_floats(c), T_buf * 2 * (size_t) c.F,
+                                       (W.lg_cap + 1) / 2});
     W.gu32 = work_alloc<float>(W.gu32_bytes / 4);
+    W.gu32_cap = W.gu32_bytes;
+    if (fit)
+        std::printf("work areas fitted to the flash kernels: attention scratch %.1f MiB, gu32 %.1f MiB, no FP16 KV copy\n",
+                    W.lg_cap * 4 / 1048576.0, W.gu32_bytes / 1048576.0);
     W.qkv = W.gu32;
     W.lg16 = (uint16_t*) W.gu32;
     W.y32 = work_alloc<float>(std::max<size_t>(kTokSlots, T_buf) * C);

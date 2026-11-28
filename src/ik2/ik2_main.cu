@@ -27,6 +27,7 @@
 #include "ik2_draft.hpp"
 #include "ik2_kernels.cuh"
 #include "ik2_spec_ctl.hpp"
+#include "ik2_sample_tail.hpp"
 #include "strata/artifact/gguf_reader.hpp"
 
 #include <array>
@@ -2075,6 +2076,24 @@ void head_exact_top(float* val, const int* idx, int n, const float* x, int C, fl
 
 int g_rcand_C = 0;     // (the last kCand forward's width and softcap, for IK2_HEAD_EXACT)
 float g_rcand_cap = 0;
+// IK2_SAMPLE_TAIL=1: sampling over the whole vocabulary, not the 1000 largest logits only.  The device adds to each
+// row's candidates the mass the rest of the row has at the request's temperature (k::cand_tail: [max, sum]); the
+// sampler draws over the 1000 and that tail as one more entry, and only if it lands there does the row's whole
+// logits come to the host for a token of the tail.  With top_p < 1 whose nucleus the 1000 do not hold, or top_k past
+// 1000, the row's logits come every time.  (A draft outside the 1000 counts as part of the tail: its own chance is
+// at most the tail's.)  On the cache path, one request at a time; the resident path keeps the 1000.
+bool g_sample_tail = false;
+float g_tail_inv_t = 0;                  // (1 / the request's temperature; 0: none taken)
+float *g_tail_d = nullptr, *g_tail_h = nullptr;   // ([16][2], device and pinned host)
+int g_tail_rows = 0;                     // (the last kCand forward's rows with a tail)
+uint64_t g_tail_n = 0, g_tail_hits = 0, g_tail_full = 0;   // (rows sampled this way; landed in the tail; whole rows)
+// row t's logits of the last kCand forward, from the device (IK2_HEAD_EXACT: its largest rescored, as rcand's)
+void rcand_row(int t, int n_vocab, std::vector<float>& row) {
+    row.resize((size_t) n_vocab);
+    CU(cudaMemcpy(row.data(), g_rcand_logits + (size_t) t * g_rcand_ld, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost));
+    if (g_head_exact)
+        head_exact_top(row.data(), nullptr, n_vocab, g_head_x + (size_t) t * g_rcand_C, g_rcand_C, g_rcand_cap);
+}
 // row t's candidates (logit, token) of the last cache-path kCand forward
 void rcand(int t, int n_vocab, std::vector<std::pair<float, int>>& cd) {
     const int* r = g_rcand_h + (size_t) t * (2 + 2 * kCandCap);
@@ -3292,6 +3311,18 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
                     k::cand_topk(W.logits + (size_t) t * c.n_rows, c.n_vocab, -c.logit_cap, c.logit_cap,
                                  kCandK + g_head_exact, kCandCap, W.cand_part, g_rcand_d + t * cs, g_s);
                 CU(cudaMemcpyAsync(g_rcand_h, g_rcand_d, (size_t) nt * cs * 4, cudaMemcpyDeviceToHost, g_s));
+                g_tail_rows = 0;
+                if (g_sample_tail && g_tail_inv_t > 0) {   // (IK2_SAMPLE_TAIL: each row's mass past its candidates)
+                    if (!g_tail_d) {
+                        CU(cudaMalloc(&g_tail_d, 16 * 2 * 4));
+                        CU(cudaHostAlloc(&g_tail_h, 16 * 2 * 4, cudaHostAllocPortable));
+                    }
+                    for (int t = 0; t < nt; ++t)
+                        k::cand_tail(W.logits + (size_t) t * c.n_rows, c.n_vocab, -c.logit_cap, c.logit_cap,
+                                     g_rcand_d + t * cs, g_tail_inv_t, g_tail_d + 2 * t, g_s);
+                    CU(cudaMemcpyAsync(g_tail_h, g_tail_d, (size_t) nt * 2 * 4, cudaMemcpyDeviceToHost, g_s));
+                    g_tail_rows = nt;
+                }
                 if (g_head_exact)
                     CU(cudaMemcpyAsync(g_head_x, W.xq + (size_t) t0 * C, (size_t) nt * C * 4, cudaMemcpyDeviceToHost, g_s));
                 CU(cudaStreamSynchronize(g_s));
@@ -4413,6 +4444,115 @@ int sample_at(const std::vector<std::pair<int, double>>& d, double u01) {
     }
     return d.back().first;
 }
+// IK2_SAMPLE_TAIL: a whole row's (logit, token) pairs as sample_dist would take them without its 1000: top_k,
+// softmax at the temperature, top_p (ties: the lower token first)
+std::vector<std::pair<int, double>> dist_whole(std::vector<std::pair<float, int>>& all, const SampleCfg& sc) {
+    const int ka = sc.top_k > 0 ? std::min(sc.top_k, (int) all.size()) : (int) all.size();
+    std::partial_sort(all.begin(), all.begin() + ka, all.end(),
+                      [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                          return a.first > b.first || (a.first == b.first && a.second < b.second);
+                      });
+    std::vector<double> pa(ka);
+    double za = 0;
+    for (int j = 0; j < ka; ++j) za += (pa[j] = std::exp((all[j].first - all[0].first) / sc.temp));
+    double acc = 0;
+    int keep = ka;
+    for (int j = 0; j < ka; ++j)
+        if ((acc += pa[j] / za) >= sc.top_p) {
+            keep = j + 1;
+            break;
+        }
+    double zk = 0;
+    for (int j = 0; j < keep; ++j) zk += pa[j];
+    std::vector<std::pair<int, double>> out(keep);
+    for (int j = 0; j < keep; ++j) out[j] = {all[j].second, pa[j] / zk};
+    return out;
+}
+// IK2_SAMPLE_TAIL: row `row`'s sampling distribution as sample_dist's, but over the whole vocabulary - the 1000
+// largest of cd, then token -1 for the rest of the row (its mass from the device), normalised together; or, when
+// the nucleus (top_p < 1) is not inside the 1000 or top_k is past them, the whole row's from its logits
+std::vector<std::pair<int, double>> sample_dist_tail(std::vector<std::pair<float, int>>& cd, const SampleCfg& sc,
+                                                     int row, int n_vocab) {
+    ++g_tail_n;
+    const int kk = std::min((int) cd.size(), kCandK);
+    std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
+                      [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+                          return a.first > b.first || (a.first == b.first && a.second < b.second);
+                      });
+    const double m = g_tail_h[2 * row], inv_t = 1.0 / sc.temp;
+    std::vector<double> pr;
+    double tail = g_tail_h[2 * row + 1];
+    // (one reference for the candidates and the tail: a candidate IK2_HEAD_EXACT rescored above the row's maximum
+    //  would overflow against it)
+    const double z_top = ik2::tail_weights(cd, kk, m, tail, inv_t, pr);
+    const double z = z_top + tail;
+    bool whole = sc.top_k > kCandK || ik2::tail_needs_whole(z);   // (nothing to normalise: the whole row's)
+    std::vector<std::pair<int, double>> out;
+    if (!whole) {
+        double acc = 0;
+        int keep = -1;
+        for (int j = 0; j < kk && keep < 0; ++j)
+            if ((acc += pr[j] / z) >= sc.top_p) keep = j + 1;
+        if (keep > 0) {   // (the nucleus inside the 1000: the tail is not in it)
+            double zk = 0;
+            for (int j = 0; j < keep; ++j) zk += pr[j];
+            for (int j = 0; j < keep; ++j) out.push_back({cd[j].second, pr[j] / zk});
+            return out;
+        }
+        if (sc.top_p < 1) whole = true;
+    }
+    if (!whole) {
+        for (int j = 0; j < kk; ++j) out.push_back({cd[j].second, pr[j] / z});
+        out.push_back({-1, tail / z});
+        return out;
+    }
+    ++g_tail_full;   // (the whole row's: sorted, top_k, softmax, top_p)
+    std::vector<float> r;
+    rcand_row(row, n_vocab, r);
+    std::vector<std::pair<float, int>> all(n_vocab);
+    for (int v = 0; v < n_vocab; ++v) all[v] = {r[v], v};
+    return dist_whole(all, sc);
+}
+// IK2_SAMPLE_TAIL: a token of row `row`'s tail (the tokens not in `top`, its 1000 largest) at u01 in [0, 1) of the
+// tail's own mass, from the row's logits
+int sample_tail(const std::vector<std::pair<int, double>>& top, int row, int n_vocab, double temp, double u01) {
+    ++g_tail_hits;
+    std::vector<float> r;
+    rcand_row(row, n_vocab, r);
+    std::vector<char> in(n_vocab, 0);
+    for (const auto& e : top)
+        if (e.first >= 0) in[e.first] = 1;
+    std::vector<std::pair<float, int>> t;
+    for (int v = 0; v < n_vocab; ++v)
+        if (!in[v]) t.push_back({r[v], v});
+    std::sort(t.begin(), t.end(), [](const std::pair<float, int>& a, const std::pair<float, int>& b) {
+        return a.first > b.first || (a.first == b.first && a.second < b.second);
+    });
+    double z = 0;
+    std::vector<double> p(t.size());
+    for (size_t j = 0; j < t.size(); ++j) z += (p[j] = std::exp((t[j].first - t[0].first) / temp));
+    double u = u01 * z;
+    for (size_t j = 0; j < t.size(); ++j)
+        if ((u -= p[j]) <= 0) return t[j].second;
+    return t.back().second;
+}
+// the token of d at u01 (in its order; d's probabilities sum to 1), the tail's (-1) resolved from row's logits with
+// what is left of u01
+int pick_dist(const std::vector<std::pair<int, double>>& d, double u01, int row, int n_vocab, double temp) {
+    double u = u01;
+    for (const auto& e : d) {
+        if (u < e.second || &e == &d.back()) {
+            if (e.first >= 0) return e.first;
+            return sample_tail(d, row, n_vocab, temp, std::clamp(e.second > 0 ? u / e.second : 0.0, 0.0, 1.0));
+        }
+        u -= e.second;
+    }
+    return d.back().first;
+}
+// IK2_SAMPLE_TAIL is to be taken for these sampling settings (a top_k within the 1000 keeps them exactly)
+bool tail_wanted(const SampleCfg& sc, int row) {
+    return g_sample_tail && sc.temp > 0 && !(sc.top_k > 0 && sc.top_k <= kCandK) && row >= 0 && row < g_tail_rows;
+}
 int sample_from(const std::vector<std::pair<int, double>>& d, std::mt19937_64& rng, int skip = -1) {
     double z = 0;
     for (const auto& e : d)
@@ -4473,15 +4613,27 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
             } else {
                 std::vector<std::pair<float, int>> cd;
                 rcand(j, c.n_vocab, cd);
-                const auto dist = sample_dist(cd, sc);
+                // (IK2_SAMPLE_TAIL: the whole vocabulary - -1 the tail; a row whose candidates overflowed is whole)
+                const bool whole = g_sample_tail && tail_wanted(sc, j) && (int) cd.size() == c.n_vocab;
+                const bool tail = tail_wanted(sc, j) && !whole;
+                const auto dist = whole  ? dist_whole(cd, sc)
+                                  : tail ? sample_dist_tail(cd, sc, j, c.n_vocab)
+                                         : sample_dist(cd, sc);
+                // (a tail pick resolved from the row's logits, with a number of its own)
+                auto resolve = [&](int t) {
+                    return t >= 0 ? t
+                                  : sample_tail(dist, j, c.n_vocab, sc.temp,
+                                                std::uniform_real_distribution<double>(0, 1)(*sc.rng));
+                };
                 if (sc.pos_rng) {   // (IK2_RNG_POS: the row's own number; a draft kept when it is the token picked)
-                    const int t = sample_at(dist, pos_u(sc.seed, sc.pos0 + j));
+                    const double u = pos_u(sc.seed, sc.pos0 + j);
+                    const int t = tail ? pick_dist(dist, u, j, c.n_vocab, sc.temp) : sample_at(dist, u);
                     next.push_back(t);
                     if (j < B - 1 && t == dr[j]) continue;
                     break;
                 }
                 if (j == B - 1) {
-                    next.push_back(sample_from(dist, *sc.rng));
+                    next.push_back(resolve(sample_from(dist, *sc.rng)));
                     break;
                 }
                 double pd = 0;
@@ -4491,7 +4643,7 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
                     next.push_back(dr[j]);
                     continue;
                 }
-                next.push_back(sample_from(dist, *sc.rng, dr[j]));
+                next.push_back(resolve(sample_from(dist, *sc.rng, dr[j])));
                 break;
             }
             if (j < B - 1 && pick == dr[j]) {
@@ -7398,6 +7550,7 @@ int main(int argc, char** argv) {
     // (IK2_RNG_POS: on unless set on the cache path's one-request server - round 3: the same speed and acceptance with
     //  real sampling; a seed's text no longer depends on the windows. The resident path keeps the old numbers unless set)
     g_rng_pos = getenv("IK2_RNG_POS") ? std::atoi(getenv("IK2_RNG_POS")) != 0 : !g_fast_want;
+    g_sample_tail = getenv("IK2_SAMPLE_TAIL") && std::atoi(getenv("IK2_SAMPLE_TAIL"));
     g_w16k_on = getenv("IK2_W16_KEEP") ? std::atoi(getenv("IK2_W16_KEEP")) != 0 : !g_fast_want;   // (on unless set)
     if (g_w16k_on && g_dense_q8)   // (the largest layer's planar matrices: what a visit's sub-chunks decode)
         for (const Layer& Ly : M.L) {
@@ -8957,6 +9110,12 @@ int main(int argc, char** argv) {
             if (cmd == "QUIT") {
                 pop_dump();
                 tok_summary();
+                if (g_tail_n)
+                    std::fprintf(stderr,
+                                 "IK2_SAMPLE_TAIL: %llu rows sampled over the whole vocabulary, %llu tokens from past "
+                                 "the 1000 largest, %llu rows whose logits came whole\n",
+                                 (unsigned long long) g_tail_n, (unsigned long long) g_tail_hits,
+                                 (unsigned long long) g_tail_full);
                 break;
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
@@ -9030,6 +9189,7 @@ int main(int argc, char** argv) {
             if (seed >= 0) rng.seed((uint64_t) seed);
             // (IK2_RNG_POS: the numbers come from the seed and the positions; without a seed one from rng)
             const uint64_t pos_seed = g_rng_pos ? (seed >= 0 ? (uint64_t) seed : rng()) : 0;
+            g_tail_inv_t = g_sample_tail && temp > 0 ? (float) (1.0 / temp) : 0.0f;   // (IK2_SAMPLE_TAIL)
             long long pick_pos = 0;   // (IK2_RNG_POS: the position the next pick_top is for)
             g_cancel = 0;
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
@@ -9174,7 +9334,18 @@ int main(int argc, char** argv) {
             // softmax(logits / T) over the top_p mass of the 1000 largest of the (logit, token) pairs given (the
             // whole vocabulary, or the candidates the resident token path found on the device: every logit of the
             // highest bins that hold 1000 - the same 1000 either way; ties: the lower token first)
+            int tail_row = -1;   // (IK2_SAMPLE_TAIL: the kCand row pick_top's candidates are; -2 a whole row given)
             auto pick_top = [&](std::vector<std::pair<float, int>>& cd) -> int {
+                SampleCfg tc;
+                tc.temp = temp, tc.top_p = top_p, tc.top_k = top_k;
+                if (g_sample_tail && temp > 0 && !(top_k > 0 && top_k <= kCandK) &&
+                    (tail_row == -2 || tail_wanted(tc, tail_row))) {
+                    const auto dist =
+                        tail_row == -2 ? dist_whole(cd, tc) : sample_dist_tail(cd, tc, tail_row, c.n_vocab);
+                    const double u01 = g_rng_pos ? pos_u(pos_seed, pick_pos)
+                                                 : std::uniform_real_distribution<double>(0, 1)(rng);
+                    return pick_dist(dist, u01, tail_row, c.n_vocab, temp);
+                }
                 const int kk = std::min((int) cd.size(), top_k > 0 ? std::min(top_k, kCandK) : kCandK);
                 std::partial_sort(cd.begin(), cd.begin() + kk, cd.end(),
                                   [](const std::pair<float, int>& a2, const std::pair<float, int>& b2) {
@@ -9206,11 +9377,13 @@ int main(int argc, char** argv) {
                 if (temp <= 0) return (int) (std::max_element(r, r + c.n_vocab) - r);
                 std::vector<std::pair<float, int>> cd(c.n_vocab);
                 for (int v = 0; v < c.n_vocab; ++v) cd[v] = {r[v], v};
+                tail_row = -2;
                 return pick_top(cd);
             };
             auto pick_cand = [&]() -> int {
                 std::vector<std::pair<float, int>> cd(g_cand.n);
                 for (int i = 0; i < g_cand.n; ++i) cd[i] = {g_cand.val[i], g_cand.idx[i]};
+                tail_row = 0;
                 return pick_top(cd);
             };
             // IK2_CAND=0: sampling takes the whole vocabulary's logits from the device every token
@@ -9227,6 +9400,7 @@ int main(int argc, char** argv) {
                 if (r) return pick(r);
                 std::vector<std::pair<float, int>> cd;
                 rcand(j, c.n_vocab, cd);
+                tail_row = (int) cd.size() == c.n_vocab ? -2 : j;   // (overflowed: its whole row)
                 if (temp > 0) return pick_top(cd);
                 auto best = cd.begin();
                 for (auto it = cd.begin(); it != cd.end(); ++it)

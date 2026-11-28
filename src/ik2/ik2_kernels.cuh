@@ -146,6 +146,10 @@ void to_f16(const float* x, size_t n, uint16_t* y, cudaStream_t s);
 
 /// x = cap tanh(x / cap), n values (the head's logits).
 void softcap(float* x, size_t n, float cap, cudaStream_t s);
+/// what cand_topk (its out, on the device) left out of x, at temperature 1 / inv_t: tail2 [2] = x's largest value m
+/// and the sum of exp((x - m) inv_t) over the values below the candidates' bins - the mass a sampler of the
+/// candidates alone would leave out
+void cand_tail(const float* x, int n, float lo, float hi, const int* out, float inv_t, float* tail2, cudaStream_t s);
 
 /// The message gates of a looped model (Inkling-2-Mini: a core layer's inputs in the core's later passes), a row a
 /// token: g = D [rms(x); rms(m)] (D [R][2 C]: x's columns first; the norms without a weight, eps),

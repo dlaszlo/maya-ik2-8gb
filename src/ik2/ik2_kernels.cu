@@ -1954,6 +1954,21 @@ __global__ void cand_threshold_kernel(const int* __restrict__ part, int n_part, 
         if (above + c < K) head[1] = 0;
     }
 }
+// what cand_topk left out, at 1 / inv_t: out [2] = the row's largest value m, and the sum of exp((x - m) inv_t) over
+// the values below the candidates' bins (a block)
+__global__ void cand_tail_kernel(const float* __restrict__ x, int n, float lo, float inv_w,
+                                 const int* __restrict__ head, float inv_t, float* out) {
+    __shared__ float sh[1024];
+    float m = -INFINITY;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) m = fmaxf(m, x[i]);
+    m = bmax(m, sh);
+    const int b0 = head[1];
+    float a = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x)
+        if (cand_bin(x[i], lo, inv_w) < b0) a += expf((x[i] - m) * inv_t);
+    a = bsum(a, sh);
+    if (threadIdx.x == 0) out[0] = m, out[1] = a;
+}
 __global__ void cand_gather_kernel(const float* __restrict__ x, int n, float lo, float inv_w, int cap, int* head,
                                    int* idx, float* val) {
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -5819,6 +5834,11 @@ void cand_topk(const float* x, int n, float lo, float hi, int K, int cap, int* s
     check("cand_topk (threshold)");
     cand_gather_kernel<<<grid((size_t) n), kBlk, 0, s>>>(x, n, lo, inv_w, cap, out, out + 2, (float*) (out + 2 + cap));
     check("cand_topk (gather)");
+}
+void cand_tail(const float* x, int n, float lo, float hi, const int* out, float inv_t, float* tail2, cudaStream_t s) {
+    if (n <= 0) return;
+    cand_tail_kernel<<<1, 1024, 0, s>>>(x, n, lo, (float) kCandBins / (hi - lo), out, inv_t, tail2);
+    check("cand_tail");
 }
 void loop_gate_mix(const float* x, const float* m, const float* a1, const float* a2, int T, int C, int R, float eps,
                    float* g, cudaStream_t s) {

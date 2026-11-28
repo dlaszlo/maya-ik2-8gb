@@ -172,6 +172,8 @@ Decode slows down with depth for a physical reason. 8 of the 48 layer visits att
 | `IK2_LAZY_CPU=1` | An expert still arriving from a background copy goes to the CPU, so the GPU does not wait for it |
 | `IK2_LAZY_MAX=2`, `IK2_LAZY_PER=1` | At most 2 background copies in flight and 1 started per layer visit. The cache still follows the text: 84% hits against 49% with no copies |
 
+On the cache path a plain token's attention runs the resident path's fused launches (`IK2_TOK_MERGE`, on: a looped pass's messages in one launch, the convs as the products' epilogue, the MoE combine with its conv, the loop gates from their exact 16-bit copies - the same results bit for bit, +5% at an 8k context on an RTX 4060); `IK2_TOK_MMA` (on) moves its attention to the tensor cores too (+7% at 8k, +21% at 62k on plain tokens; a rounding-level change, `0` for the scalar kernels). A long prompt's layer-major passes keep each visit's dense matrices decoded across their sub-chunks (`IK2_W16_KEEP`, on: 4-5% of the prompt's time), and the slots the prompt borrowed come back filled with the experts it picked most (`IK2_REFILL`, on). docs/SETTINGS.md has the switches and their measurements.
+
 The limits on that laptop: the CPU computes a miss at 37 to 41 GB/s of the 58 GB/s the RAM gives, and the GPU kernels of a token take about 15 ms. A longer context leaves less VRAM for the cache, so 32,768 tokens give about 36 tok/s and 65,536 about 32.
 
 ## How it works

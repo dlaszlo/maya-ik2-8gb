@@ -2517,6 +2517,309 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     }
 }
 
+// ---- the cache path's plain token (K1): its attention and router with the resident path's launches
+// A forward() of one token outside a verify window (T == 1, !g_rec; not the resident path, no --dump, no IK2_COV_OUT,
+// one GPU, one slot) - a decoded token, or a prompt's one-token call through forward() - takes run_token_attn on the
+// layers that qualify (g_tok_ok); every other call, and every layer that does not qualify, run_layer_attn as before.
+// The state (K / V, conv histories, messages) is laid out the same on both, so a layer falls back on its own.
+//   IK2_TOK_MERGE (bits, 0: off): 1 run_token_attn with run_layer_attn's very launches (the base the others build on;
+//                 every other bit, IK2_TOK_MMA and IK2_TOK_F32 imply it), 2 a looped pass's messages for every core
+//                 layer in one launch, 4 the MoE's combine and its conv in one launch, 8 the products with their convs
+//                 as the epilogue (and a looped sliding layer's q, k and v products one launch), 16 a looped layer's
+//                 message gates from their 16-bit copies (exact ones: a gate's F32 values are BF16's, made at load;
+//                 the resident path's IK2_GATE_BF16 - half the gates' bytes read, 54 MiB more VRAM).  All bit for bit.
+//   IK2_TOK_MMA   1: the attention on the tensor cores on every layer, 2: on the full layers only (rounding: FP16 q
+//                 and probabilities; the kernel the resident path's tokens take, its splits as many as fill the device).
+//   IK2_TOK_F32   1: the sinks in the clips' launch, the full layers' dynamic taps and a looped layer's norms by the
+//                 F32 kernels the resident path takes instead of cuBLAS over FP16 rows; 2: the router too (rounding;
+//                 the router's can move a near tie to another expert).
+//   IK2_TOK_CHECK=n: the first n such tokens through both paths from the same state, compared (a measurement switch,
+//                 meaningful in the deterministic mode: IK2_CPU=0, no cache policy).
+bool g_fast = false;        // set at load: every expert resident, one GPU, the dense weights as blocks (IK2_FAST=0: no)
+int g_mma_split = 1;        // its blocks a K / V head (k::attn_decode_mma_blocks: the device filled once)
+int g_tok_merge = 0, g_tok_mma = 0, g_tok_f32 = 0;
+bool g_tok_merge_set = false, g_tok_mma_set = false;   // (unset on the cache path: IK2_TOK_MERGE=31, IK2_TOK_MMA=1)
+bool g_tok_on = false;
+bool g_tok_mma_ok = false;    // the tensor-core attention's shape (D = 128, H / KV <= 8, KV | H, every ring >= 16)
+std::vector<char> g_tok_ok;   // by layer: its matrices planar Q8_0 and fused, the small ones FP16 (run_token_attn's)
+int g_tok_force = 0;          // (IK2_TOK_CHECK: 1 the token path whatever, 2 run_layer_attn whatever)
+int g_tok_check = 0;          // (IK2_TOK_CHECK: the tokens still to check)
+bool g_tok_picks_on = false;  // (IK2_TOK_CHECK: every visit's picks, in order)
+std::vector<int> g_tok_picks;
+struct TokCount {             // (the coverage: how often each part ran)
+    unsigned long long tokens = 0, attn = 0, fallback = 0, msg_pass = 0, combine = 0, conv = 0, mma = 0, f32 = 0,
+                       router = 0;
+} g_tok_n;
+bool tok_scope(int T, const std::string& dump) {
+    return g_tok_on && g_tok_force != 2 && T == 1 && !g_rec && !g_fast && dump.empty() && g_cov.dir.empty();
+}
+// IK2_TL=3: the token path's steps timed by events on the stream (nothing synchronised between them), summed by the
+// kind of visit (sliding / full, with or without a looped pass's messages).  A step's time is from the event before
+// it to its own: the GPU's time on it, and any time it sat idle for the host's next launch.
+struct TokTl {
+    enum { kMsg, kNorm, kProj, kSink, kDyn, kConv, kPrep, kAttn, kGate, kOut, kMoeNorm, kRouter, kRoute, kExperts,
+           kCombine, kSteps };
+    static constexpr int kEv = 24;
+    bool on = false;
+    std::vector<cudaEvent_t> ev;
+    std::vector<signed char> step;
+    std::vector<int> n, kind;
+    double ms[4][kSteps] = {};
+    long visits[4] = {}, tokens = 0;
+    int vis = -1;
+    void init(int n_visit) {
+        on = true;
+        ev.resize((size_t) n_visit * kEv), step.assign(ev.size(), -1), n.assign(n_visit, 0), kind.assign(n_visit, 0);
+        for (auto& e : ev) CU(cudaEventCreate(&e));
+    }
+    void rec(int s) {
+        const int i = n[vis]++;
+        if (i >= kEv) die("IK2_TL=3: too many events a visit");
+        step[(size_t) vis * kEv + i] = (signed char) s;
+        CU(cudaEventRecord(ev[(size_t) vis * kEv + i], g_s));
+    }
+    void begin(int v, int k) {
+        if (!on) return;
+        vis = v, n[v] = 0, kind[v] = k;
+        rec(-1);
+    }
+    void mark(int s) {
+        if (on && vis >= 0) rec(s);
+    }
+    void end_token() {   // (after the token's last launch: the stream is synchronised)
+        if (!on || vis < 0) return;
+        CU(cudaStreamSynchronize(g_s));
+        for (size_t v = 0; v < n.size(); ++v) {
+            if (n[v] < 2) continue;
+            for (int i = 1; i < n[v]; ++i) {
+                float t = 0;
+                CU(cudaEventElapsedTime(&t, ev[v * kEv + i - 1], ev[v * kEv + i]));
+                ms[kind[v]][step[v * kEv + i]] += t;
+            }
+            ++visits[kind[v]], n[v] = 0;
+        }
+        ++tokens, vis = -1;
+    }
+    void print() const {
+        if (!on || !tokens) return;
+        static const char* name[kSteps] = {"messages", "norm",  "products", "sink",   "dyn taps",  "k / v conv",
+                                           "clips",    "attention", "gate", "output", "MoE norm", "router",
+                                           "routing and copies", "experts (and the host)", "combine"};
+        static const char* kn[4] = {"sliding", "full", "sliding, messages", "full, messages"};
+        std::printf("token path steps (IK2_TL=3, events), ms a token over %ld tokens:\n", tokens);
+        double all[kSteps] = {};
+        for (int k = 0; k < 4; ++k) {
+            if (!visits[k]) continue;
+            std::printf("  %s (%.1f visits a token):", kn[k], (double) visits[k] / tokens);
+            for (int s = 0; s < kSteps; ++s)
+                if (ms[k][s] > 0) std::printf(" %s %.3f,", name[s], ms[k][s] / tokens), all[s] += ms[k][s];
+            std::printf("\n");
+        }
+        std::printf("  all:");
+        double sum = 0;
+        for (int s = 0; s < kSteps; ++s)
+            if (all[s] > 0) std::printf(" %s %.3f,", name[s], all[s] / tokens), sum += s == kExperts ? 0 : all[s];
+        std::printf(" (but the experts: %.3f)\n", sum / tokens);
+    }
+} g_ttl;
+
+// One token's attention + post-attention conv + residual into r_out ([C]), on a layer that qualifies (g_tok_ok): as
+// run_layer_attn's T == 1 branch (IK2_DENSE=q8: the products straight over the planar blocks, F32 inputs), with the
+// IK2_TOK_* changes.  Always the Work's buffers of now (the prefill's large passes lend and take back some of them).
+void run_token_attn(const Model& M, Layer& Ly, int l, int pos0, const float* h_in, int nb, float* r_out, Work& W,
+                    const float* msg) {
+    const Config& c = M.c;
+    const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
+    const bool conv = g_tok_merge & 8, f32 = g_tok_f32 >= 1;
+    const bool mma = g_tok_mma_ok && (g_tok_mma == 1 || (g_tok_mma == 2 && !Ly.sliding));
+    auto blk = [&](int i) { return W.blocks + ((size_t) i * W.blk_ld) * C; };
+    if (qkv_floats(c) * 4 > W.gu32_cap) die("a layer's projections overrun gu32 (W.qkv)");
+    ++g_tok_n.attn;
+    g_tok_n.conv += conv, g_tok_n.mma += mma, g_tok_n.f32 += f32;
+    // the norms: W.xq (q's and, on a sliding layer without messages, k's and v's input), W.xk, W.xv in F32, and the
+    // FP16 rows the cuBLAS products take (W.x16, W.xk16, W.xv16) unless IK2_TOK_F32
+    const uint16_t* xk16 = W.x16;
+    const uint16_t* xv16 = W.x16;
+    const float *in_k = W.xq, *in_v = W.xq;
+    if (msg) {
+        k::ResStates st{};
+        for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
+        st.st[nb] = h_in;
+        k::attn_res(st, nb + 1, Ly.res_score, Ly.n_res_q, 1, C, 1e-6f, W.lp_in, g_s);
+        const float* nw[3] = {Ly.sliding ? Ly.attn_norm : Ly.q_in_norm, Ly.sliding ? Ly.attn_norm : Ly.k_in_norm,
+                              Ly.sliding ? Ly.attn_norm : Ly.v_in_norm};
+        uint16_t* y16[3] = {W.x16, W.xk16, W.xv16};
+        float* y32[3] = {W.xq, W.xk, W.xv};
+        k::LoopGate gt[3];
+        for (int j = 0; j < 3; ++j)
+            gt[j] = {W.lp_in + (size_t) (Ly.n_res_q == 3 ? j : 0) * C, msg + (size_t) j * C, Ly.lp_down[j],
+                     Ly.lp_forget[j], Ly.lp_gain[j], y32[j]};
+        if (g_tok_merge & 16)   // (their exact 16-bit copies, where every gate has them)
+            for (int j = 0; j < 3; ++j) gt[j].compact[0] = Ly.lp_bf[j][0], gt[j].compact[1] = Ly.lp_bf[j][1],
+                                        gt[j].compact[2] = Ly.lp_bf[j][2];
+        k::loop_gates(gt, 3, 1, C, c.rank, 1e-6f, W.lp_g, g_s);
+        if (f32)
+            k::rms_multi(k::RmsJobs{{y32[0], y32[1], y32[2]}, {nw[0], nw[1], nw[2]}, {y32[0], y32[1], y32[2]}}, 3, C,
+                         c.eps, g_s);
+        else
+            for (int j = 0; j < 3; ++j) k::rms_f16(y32[j], nw[j], 1, C, c.eps, y16[j], y32[j], g_s);
+        in_k = W.xk, in_v = W.xv;
+        xk16 = W.xk16, xv16 = W.xv16;
+    } else if (l > 0) {
+        k::ResStates st{};
+        for (int i = 0; i < nb; ++i) st.st[i] = blk(i);
+        st.st[nb] = h_in;
+        k::RmsOuts outs{};
+        if (Ly.sliding) {
+            outs.w[0] = Ly.attn_norm, outs.y16[0] = W.x16, outs.y32[0] = W.xq;
+        } else {
+            outs.w[0] = Ly.q_in_norm, outs.w[1] = Ly.k_in_norm, outs.w[2] = Ly.v_in_norm;
+            outs.y16[0] = W.x16, outs.y16[1] = W.xk16, outs.y16[2] = W.xv16;
+            outs.y32[0] = W.xq, outs.y32[1] = W.xk, outs.y32[2] = W.xv;
+            in_k = W.xk, in_v = W.xv;
+            xk16 = W.xk16, xv16 = W.xv16;
+        }
+        k::attn_res_rms_f16(st, nb + 1, Ly.res_score, Ly.n_res_q, 1, C, 1e-6f, c.eps, outs, g_s);
+    } else if (Ly.sliding) {
+        k::rms_f16(h_in, Ly.attn_norm, 1, C, c.eps, W.x16, W.xq, g_s);
+    } else {
+        k::rms_f16(h_in, Ly.q_in_norm, 1, C, c.eps, W.x16, W.xq, g_s);
+        k::rms_f16(h_in, Ly.k_in_norm, 1, C, c.eps, W.xk16, W.xk, g_s);
+        k::rms_f16(h_in, Ly.v_in_norm, 1, C, c.eps, W.xv16, W.xv, g_s);
+        in_k = W.xk, in_v = W.xv;
+        xk16 = W.xk16, xv16 = W.xv16;
+    }
+    g_ttl.mark(TokTl::kNorm);
+    // the products: q | k | v | r | gate (a sliding layer), q | r | gate and k, v (a full one); the short convs of k
+    // and v in their products' launch (IK2_TOK_MERGE & 8) or after
+    float *q_p = W.qkv, *k_p, *v_p, *r_p, *gate_p, *sink_p = W.sink;
+    float *kd_p = W.dyn, *vd_p = W.dyn;
+    if (Ly.sliding) {
+        const Mat& m = Ly.wqkvrg;
+        k_p = q_p + HD, v_p = k_p + KD, r_p = v_p + KD, gate_p = r_p + HR;
+        const k::MvConv ck{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv};
+        const k::MvConv cv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv};
+        if (conv) {
+            if (msg)   // (q, k and v each with its input: k's and v's rows take theirs, one launch)
+                k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, W.xq, W.qkv, ck, cv, g_s, k::MvAlt{W.xk, HD, KD},
+                               k::MvAlt{W.xv, HD + KD, KD});
+            else
+                k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, W.xq, W.qkv, ck, cv, g_s);
+            g_ttl.mark(TokTl::kProj);
+        } else {
+            if (msg) {
+                const int N = m.N;
+                matmul_rows(m, 0, HD, W.xq, W.x16, 1, W.qkv, N);
+                matmul_rows(m, HD, KD, in_k, xk16, 1, W.qkv + HD, N);
+                matmul_rows(m, HD + KD, KD, in_v, xv16, 1, W.qkv + HD + KD, N);
+                matmul_rows(m, HD + 2 * KD, N - HD - 2 * KD, W.xq, W.x16, 1, W.qkv + HD + 2 * KD, N);
+            } else {
+                matmul(m, W.xq, W.x16, 1, W.qkv, m.N);
+            }
+            g_ttl.mark(TokTl::kProj);
+        }
+        if (!f32) {
+            gemm16(Ly.sink16, c.H, C, W.x16, 1, sink_p, c.H);
+            g_ttl.mark(TokTl::kSink);
+        }
+        if (!conv) {
+            k::conv4_res(k_p, Ly.h_k, Ly.sc_k, nullptr, 0, 1, KD, nullptr, W.kconv, g_s);
+            k::conv4_res(v_p, Ly.h_v, Ly.sc_v, nullptr, 0, 1, KD, nullptr, W.vconv, g_s);
+            g_ttl.mark(TokTl::kConv);
+        }
+    } else {
+        mv1(Ly.wqrg, W.xq, W.qkv);
+        r_p = q_p + HD, gate_p = r_p + HR;
+        k_p = W.kk, v_p = W.vv;
+        g_ttl.mark(TokTl::kProj);
+        if (!f32) {
+            gemm16(Ly.sink16, c.H, C, W.x16, 1, sink_p, c.H);
+            g_ttl.mark(TokTl::kSink);
+        }
+        if (conv) {   // (both taps first, so two areas; then each product with its conv)
+            vd_p = W.dyn + (size_t) c.KV * 4;
+            if (f32) {
+                k::mv_f16(Ly.sc_k_dyn16, c.KV * 4, C, in_k, kd_p, g_s);
+                k::mv_f16(Ly.sc_v_dyn16, c.KV * 4, C, in_v, vd_p, g_s);
+            } else {
+                gemm16(Ly.sc_k_dyn16, c.KV * 4, C, xk16, 1, kd_p, c.KV * 4);
+                gemm16(Ly.sc_v_dyn16, c.KV * 4, C, xv16, 1, vd_p, c.KV * 4);
+            }
+            g_ttl.mark(TokTl::kDyn);
+            mv1c(Ly.wk, in_k, k_p, k::MvConv{0, KD, Ly.h_k, Ly.sc_k, kd_p, c.KV, nullptr, W.kconv});
+            mv1c(Ly.wv, in_v, v_p, k::MvConv{0, KD, Ly.h_v, Ly.sc_v, vd_p, c.KV, nullptr, W.vconv});
+            g_ttl.mark(TokTl::kProj);
+        } else {   // (as run_layer_attn: k's product, taps and conv, then v's in the same taps' area)
+            for (int j = 0; j < 2; ++j) {
+                const Mat& m = j ? Ly.wv : Ly.wk;
+                float* x_p = j ? v_p : k_p;
+                mv1(m, j ? in_v : in_k, x_p);
+                g_ttl.mark(TokTl::kProj);
+                if (f32) k::mv_f16(j ? Ly.sc_v_dyn16 : Ly.sc_k_dyn16, c.KV * 4, C, j ? in_v : in_k, kd_p, g_s);
+                else gemm16(j ? Ly.sc_v_dyn16 : Ly.sc_k_dyn16, c.KV * 4, C, j ? xv16 : xk16, 1, kd_p, c.KV * 4);
+                g_ttl.mark(TokTl::kDyn);
+                k::conv4_res(x_p, j ? Ly.h_v : Ly.h_k, j ? Ly.sc_v : Ly.sc_k, kd_p, c.KV, 1, KD, nullptr,
+                             j ? W.vconv : W.kconv, g_s);
+                g_ttl.mark(TokTl::kConv);
+            }
+        }
+    }
+    // the clips, the token's K and V into the cache at its position (W.pos: pos0), the attention.  (W.x16: with the
+    // tensor cores the clipped q's FP16 copy - the sink's cuBLAS product above is done with the norm's rows by then)
+    const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f, v_scale = 32.0f;
+    const float k_inv = 1.0f / k_scale, v_inv = 1.0f / v_scale;   // (run_layer_attn's very scales)
+    const float qk_scale = 1.0f / std::sqrt((float) c.D);
+    uint16_t* q16 = mma ? W.x16 : nullptr;
+    const uint16_t* sink_w = f32 ? Ly.sink16 : nullptr;   // (IK2_TOK_F32: the sinks in this launch, from W.xq)
+    if (g_kv_fp8)
+        k::prep_qkv_r_fp8_at(q_p, Ly.q_clip, W.kconv, Ly.kc8, W.vconv, Ly.vc8, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
+                             c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, k_scale,
+                             v_scale, q16, g_s, sink_w, W.xq, C, sink_p, Ly.page_table);
+    else
+        k::prep_qkv_r_f16_at(q_p, Ly.q_clip, W.kconv, Ly.kc, W.vconv, Ly.vc, r_p, Ly.r_clip, c.H, c.KV, c.D, c.d_rel,
+                             c.qk_clip, c.rel_clip, c.eps, W.pos, !Ly.sliding, c.alpha, c.n_floor, Ly.kv_cap, q16, g_s,
+                             sink_w, W.xq, C, sink_p, Ly.page_table);
+    g_ttl.mark(TokTl::kPrep);
+    const int extent = Ly.sliding ? c.extent_swa : c.extent;
+    const int window = Ly.sliding ? c.window : (1 << 30);
+    const int k0 = Ly.sliding ? std::max(0, pos0 - c.window + 1) : 0;
+    const int nk = pos0 + 1 - k0;
+    const int ring = Ly.sliding ? Ly.kv_cap : 0;
+    if (mma) {   // (the gate and the output's FP16 copy in its merge; the resident path's splits)
+        const int ns = Ly.sliding ? std::min(g_mma_split, std::max(1, (c.window + 63) / 64)) : g_mma_split;
+        if (k::attn_decode_mma_scratch(c.H, ns) > W.lg_cap) die("the attention scratch: the tensor cores' partials");
+        if (g_kv_fp8)
+            k::attn_decode_mma_fp8(q16, r_p, sink_p, Ly.kc8, Ly.vc8, ring, c.H, c.KV, nullptr, pos0, ns,
+                                   qk_scale * k_inv, v_inv, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p,
+                                   W.x16, g_s, Ly.page_table);
+        else
+            k::attn_decode_mma_f16(q16, r_p, sink_p, Ly.kc, Ly.vc, ring, c.H, c.KV, nullptr, pos0, ns, qk_scale,
+                                   Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, gate_p, W.x16, g_s, Ly.page_table);
+        g_ttl.mark(TokTl::kAttn);
+    } else {
+        if (attn_scratch_floats(c, 1, nk, false, 0) > W.lg_cap) die("the attention scratch: a token's partials");
+        if (g_kv_fp8)
+            k::attn_decode_fp8(q_p, r_p, sink_p, Ly.kc8, Ly.vc8, ring, c.H, c.KV, c.D, k0, nk, pos0, qk_scale * k_inv,
+                               v_inv, Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s, Ly.page_table);
+        else
+            k::attn_decode_f16(q_p, r_p, sink_p, Ly.kc, Ly.vc, ring, c.H, c.KV, c.D, k0, nk, pos0, qk_scale,
+                               Ly.rel_proj, c.d_rel, extent, window, W.lg, W.o, g_s, Ly.page_table);
+        g_ttl.mark(TokTl::kAttn);
+        k::gate_mul_f16(W.o, gate_p, (size_t) HD, W.x16, true, g_s);
+        g_ttl.mark(TokTl::kGate);
+    }
+    // the output product and its conv (and the stream added, but where a block starts: there it joins the blocks)
+    const bool first = l % c.block == 0;
+    if (first) CU(cudaMemcpyAsync(blk(nb), h_in, (size_t) C * 4, cudaMemcpyDeviceToDevice, g_s));
+    if (conv) {
+        mv1c(Ly.wo, W.o, W.tmp, k::MvConv{0, C, Ly.h_attn, Ly.sc_attn, nullptr, 0, first ? nullptr : h_in, r_out});
+    } else {
+        mv1(Ly.wo, W.o, W.tmp);
+        k::conv4_res(W.tmp, Ly.h_attn, Ly.sc_attn, nullptr, 0, 1, C, first ? nullptr : h_in, r_out, g_s);
+    }
+    g_ttl.mark(TokTl::kOut);
+}
+
 // A layer-major prefill pass of many tokens uses nearly every expert of a layer, so the ones not in VRAM can be
 // copied in before the layer's routing is known: while the previous layer's experts and this layer's attention run.
 // The copy stream then has no idle gap between layers. Slots are taken at the current tick, which keeps the previous
@@ -2970,13 +3273,11 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
 // embedding and its logits: no routing round trip a layer, no table upload.  The position is read on the device too
 // (W.pos), so a token's launches do not change from one token to the next and are replayed as one CUDA graph.  The
 // dense weights are the GGUF's blocks (IK2_DENSE=q8, the default when the experts fit), one product a launch.
-bool g_fast = false;        // set at load: every expert resident, one GPU, the dense weights as blocks (IK2_FAST=0: no)
 bool g_fast_want = false;
 bool g_graph = true;        // IK2_GRAPH=0: the resident path's launches one by one
 bool g_block = true;        // IK2_BLOCK=0: a verify window through forward() instead of the block path
 int g_attn_mma = 1;         // a token's attention on the tensor cores (IK2_ATTN_MMA=0: the scalar kernels; 2: the
                             // layers without a window only)
-int g_mma_split = 1;        // its blocks a K / V head (k::attn_decode_mma_blocks: the device filled once)
 struct FastGraph {
     cudaGraph_t graph = nullptr;
     cudaGraphExec_t exec = nullptr;
@@ -4138,6 +4439,156 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, m - 1);
 }
 
+// IK2_TOK_CHECK=n: a token through the token path and then through run_layer_attn from the same state (every visit's
+// four conv histories put back between; its K / V rows the second run writes again), compared: the logits (W.logits,
+// whatever the output mode), the final normed hidden, the drafter's taps, and visit by visit the picks, the K / V rows
+// at the position and the conv histories after - the first that differs says where (the k / v products and their
+// convs, the clips, the attention and its output, the MoE).  A row on each side of the position is a sentinel: a
+// kernel that wrote past its own row shows there.  The run goes on from run_layer_attn's state.  Meaningful in the
+// deterministic mode only (IK2_CPU=0, no cache policy): with the CPU lane the expert cache moves between the runs.
+struct TokCheckSum {
+    long tokens = 0, same = 0;
+    double kl_max = 0, d_max = 0;
+} g_tok_cs;
+void tok_check(Model& M, const int* tok, int pos0, bool all_logits, OutMode out_mode, const std::string& dump,
+               std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp) {
+    const Config& c = M.c;
+    const int C = c.C, KD = c.KV * c.D, nv = c.n_visit;
+    const size_t rowb = (size_t) KD * (g_kv_fp8 ? 1 : 2);
+    Work& W = dev_work(0);
+    const size_t hist_f = (size_t) 6 * KD + 6 * C;   // a visit's four histories, floats
+    static float *save = nullptr, *got[2] = {};
+    static uint8_t *kv[2] = {}, *sent[2] = {};
+    static float* taps[2] = {};
+    if (!save) {
+        save = dalloc<float>(nv * hist_f);
+        for (int r = 0; r < 2; ++r) {
+            got[r] = dalloc<float>(nv * hist_f);
+            kv[r] = dalloc<uint8_t>((size_t) nv * 2 * rowb);
+            sent[r] = dalloc<uint8_t>((size_t) nv * 4 * rowb);
+            if (g_taps) taps[r] = dalloc<float>((size_t) 8 * C);
+        }
+    }
+    auto hists = [&](float* to, bool back) {   // (back: from `to` into the visits')
+        for (int v = 0; v < nv; ++v) {
+            const Visit& Vi = M.V[v];
+            float* d = to + v * hist_f;
+            float* h[4] = {Vi.h_k, Vi.h_v, Vi.h_attn, Vi.h_mlp};
+            const size_t n[4] = {(size_t) 3 * KD, (size_t) 3 * KD, (size_t) 3 * C, (size_t) 3 * C};
+            for (int i = 0; i < 4; ++i, d += n[i - 1])
+                CU(cudaMemcpyAsync(back ? h[i] : d, back ? d : h[i], n[i] * 4, cudaMemcpyDeviceToDevice, g_s));
+        }
+    };
+    auto slot_of = [&](const Visit& Vi, int p) { return M.L[Vi.l].sliding ? p % Vi.kv_cap : p; };
+    // the sentinels: the rows before and after the position (a full layer's next row only within what is not lent)
+    auto rows = [&](uint8_t* to, int what) {   // what 0: the position's K / V rows; 1: the sentinels
+        for (int v = 0; v < nv; ++v) {
+            const Visit& Vi = M.V[v];
+            const uint8_t* kc = g_kv_fp8 ? Vi.kc8 : (const uint8_t*) Vi.kc;
+            const uint8_t* vc = g_kv_fp8 ? Vi.vc8 : (const uint8_t*) Vi.vc;
+            const bool sl = M.L[Vi.l].sliding;
+            const int ps[2] = {pos0 - 1, sl ? pos0 + 1 : pos0 - 2};
+            for (int j = 0; j < (what ? 2 : 1); ++j) {
+                const int p = what ? ps[j] : pos0;
+                uint8_t* d = to + ((size_t) v * (what ? 4 : 2) + 2 * j) * rowb;
+                if (p < 0) {
+                    CU(cudaMemsetAsync(d, 0, 2 * rowb, g_s));
+                    continue;
+                }
+                const size_t at = (size_t) slot_of(Vi, p) * rowb;
+                CU(cudaMemcpyAsync(d, kc + at, rowb, cudaMemcpyDeviceToDevice, g_s));
+                CU(cudaMemcpyAsync(d + rowb, vc + at, rowb, cudaMemcpyDeviceToDevice, g_s));
+            }
+        }
+    };
+    std::vector<float> lg[2], xq[2];
+    std::vector<int> picks[2];
+    rows(sent[0], 1);
+    hists(save, false);
+    const size_t n0 = logits_out.size();
+    for (int r = 0; r < 2; ++r) {
+        if (r) hists(save, true), logits_out.resize(n0);
+        g_tok_force = r ? 2 : 1;
+        g_tok_picks.clear(), g_tok_picks_on = true;
+        forward(M, tok, 1, pos0, all_logits, out_mode, dump, logits_out, argmax_out, t_exp, 0);
+        g_tok_picks_on = false, g_tok_force = 0;
+        picks[r] = g_tok_picks;
+        hists(got[r], false);
+        rows(kv[r], 0);
+        if (!r) rows(sent[1], 1);
+        if (g_taps)   // (row 0 of each of the drafter's taps: g_final_tap + 1 of them)
+            CU(cudaMemcpy2DAsync(taps[r], (size_t) C * 4, g_taps, (size_t) g_taps_ld * C * 4, (size_t) C * 4,
+                                 g_final_tap + 1, cudaMemcpyDeviceToDevice, g_s));
+        lg[r].resize(c.n_vocab), xq[r].resize(C);
+        CU(cudaMemcpyAsync(lg[r].data(), W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+        CU(cudaMemcpyAsync(xq[r].data(), W.xq, (size_t) C * 4, cudaMemcpyDeviceToHost, g_s));
+        CU(cudaStreamSynchronize(g_s));
+    }
+    auto dev_same = [&](const void* a, const void* b, size_t n) {
+        std::vector<uint8_t> x(n), y(n);
+        CU(cudaMemcpy(x.data(), a, n, cudaMemcpyDeviceToHost));
+        CU(cudaMemcpy(y.data(), b, n, cudaMemcpyDeviceToHost));
+        return std::memcmp(x.data(), y.data(), n) == 0;
+    };
+    // the first visit and the first of its parts that differs
+    std::string first = "none";
+    for (int v = 0; v < nv && first == "none"; ++v) {
+        const size_t pk = (size_t) v * c.K;
+        if (picks[0].size() >= pk + c.K && picks[1].size() >= pk + c.K &&
+            !std::equal(picks[0].begin() + pk, picks[0].begin() + pk + c.K, picks[1].begin() + pk))
+            first = "visit " + std::to_string(v) + " picks";
+        const char* part[4] = {"k conv history (k's product)", "v conv history (v's product)",
+                               "attention output conv history", "MoE conv history"};
+        const size_t off[5] = {0, (size_t) 3 * KD, (size_t) 6 * KD, (size_t) 6 * KD + 3 * C, hist_f};
+        for (int i = 0; i < 4 && first == "none"; ++i) {
+            if (i == 2 && !dev_same(kv[0] + (size_t) v * 2 * rowb, kv[1] + (size_t) v * 2 * rowb, 2 * rowb))
+                first = "visit " + std::to_string(v) + " K / V rows (the clips)";
+            else if (!dev_same(got[0] + v * hist_f + off[i], got[1] + v * hist_f + off[i], (off[i + 1] - off[i]) * 4))
+                first = "visit " + std::to_string(v) + " " + part[i];
+        }
+    }
+    const bool sent_ok = dev_same(sent[0], sent[1], (size_t) nv * 4 * rowb);
+    const bool taps_ok = !g_taps || dev_same(taps[0], taps[1], (size_t) (g_final_tap + 1) * C * 4);
+    size_t same = 0;
+    double dmax = 0, kl = 0, m0 = -1e30, m1 = -1e30, z0 = 0, z1 = 0;
+    int a0 = 0, a1 = 0;
+    for (int i = 0; i < c.n_vocab; ++i) {
+        same += std::memcmp(&lg[0][i], &lg[1][i], 4) == 0;
+        dmax = std::max(dmax, (double) std::fabs(lg[0][i] - lg[1][i]));
+        if (lg[0][i] > m0) m0 = lg[0][i], a0 = i;
+        if (lg[1][i] > m1) m1 = lg[1][i], a1 = i;
+    }
+    for (int i = 0; i < c.n_vocab; ++i) z0 += std::exp(lg[0][i] - m0), z1 += std::exp(lg[1][i] - m1);
+    for (int i = 0; i < c.n_vocab; ++i) {   // KL(old || new): the reference run_layer_attn's
+        const double l1 = lg[1][i] - m1 - std::log(z1), l0 = lg[0][i] - m0 - std::log(z0);
+        kl += std::exp(l1) * (l1 - l0);
+    }
+    const bool hid = std::memcmp(xq[0].data(), xq[1].data(), (size_t) C * 4) == 0;
+    ++g_tok_cs.tokens, g_tok_cs.same += same == (size_t) c.n_vocab && hid && first == "none";
+    g_tok_cs.kl_max = std::max(g_tok_cs.kl_max, kl), g_tok_cs.d_max = std::max(g_tok_cs.d_max, dmax);
+    std::printf("TOKCHECK pos %d: logits the same %zu/%d, max |d| %.3g, KL %.3g, top %d / %d; final hidden %s; first "
+                "difference: %s; sentinel rows %s; taps %s%s\n",
+                pos0, same, c.n_vocab, dmax, kl, a0, a1, hid ? "the same" : "differs", first.c_str(),
+                sent_ok ? "untouched" : "CHANGED", taps_ok ? "the same" : "differ",
+                g_pool ? " (the CPU lane is on: not the deterministic mode)" : "");
+    std::fflush(stdout);
+}
+
+// the token path's counters, IK2_TOK_CHECK's summary and IK2_TL=3's steps (at the end of a run, or of --serve)
+void tok_summary() {
+    if (g_tok_on)
+        std::printf("token path: %llu tokens, %llu visits on run_token_attn (%llu on run_layer_attn), %llu passes' "
+                    "messages in one launch, %llu combines with their conv, %llu visits' products with their convs, "
+                    "%llu on the tensor cores, %llu with F32 sinks / taps, %llu F32 routers\n",
+                    g_tok_n.tokens, g_tok_n.attn, g_tok_n.fallback, g_tok_n.msg_pass, g_tok_n.combine, g_tok_n.conv,
+                    g_tok_n.mma, g_tok_n.f32, g_tok_n.router);
+    if (g_tok_cs.tokens)
+        std::printf("IK2_TOK_CHECK: %ld tokens, %ld the same bit for bit (logits, hidden, every visit's state); KL at "
+                    "most %.3g, |d| at most %.3g\n", g_tok_cs.tokens, g_tok_cs.same, g_tok_cs.kl_max, g_tok_cs.d_max);
+    g_ttl.print();
+    std::fflush(stdout);
+}
+
 void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode out_mode, const std::string& dump,
              std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, int slot) {
     k::enable_grouped_tensor_products(allow_short_batch_products());
@@ -4147,6 +4598,13 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         fast_token(M, tok[0], pos0, out_mode, logits_out, argmax_out, slot);
         return;
     }
+    if (g_tok_check > 0 && g_tok_force == 0 && tok_scope(T, dump) && slot == 0) {   // (IK2_TOK_CHECK)
+        --g_tok_check;
+        tok_check(M, tok, pos0, all_logits, out_mode, dump, logits_out, argmax_out, t_exp);
+        return;
+    }
+    const bool tok_path = tok_scope(T, dump) && slot == 0;
+    if (tok_path) ++g_tok_n.tokens;
     // (kCand: run_head's candidates on this path too - g_cand for one token, rcand() for a window's rows; more than
     //  16 rows: the logits)
     if (out_mode == OutMode::kCand && T > 16) out_mode = OutMode::kLogits, g_cand.n = -1;
@@ -4235,13 +4693,27 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 nb = nb_pre;
             }
         }
-        if (M.V[vis].pass > 0) {   // the layer's messages: q's, k's, v's, the MoE's
+        const bool tok_attn = tok_path && g_tok_ok[l];
+        if (tok_path) g_ttl.begin(vis, (Ly.sliding ? 0 : 1) + (M.V[vis].pass > 0 ? 2 : 0));
+        if (M.V[vis].pass > 0 && tok_path && (g_tok_merge & 2)) {
+            // (IK2_TOK_MERGE & 2: the pass's messages, every core layer's at once - the bank stays as it is until
+            //  the pass ends - as the resident path's; every layer of the pass takes its slice, on either path)
+            if (l == c.core0) {
+                k::ResStates st{};
+                for (int i = 0; i < n_bank; ++i) st.st[i] = W.lp_bank + (size_t) i * C;
+                k::attn_res_jobs(st, n_bank, M.lp_query_all, 2, 2 * (c.core1 - c.core0), C, 1e-6f, W.lp_msg_all, g_s);
+                ++g_tok_n.msg_pass;
+            }
+            msg = W.lp_msg_all + (size_t) (l - c.core0) * 4 * C;   // (q, k | v, MoE)
+            g_ttl.mark(TokTl::kMsg);
+        } else if (M.V[vis].pass > 0) {   // the layer's messages: q's, k's, v's, the MoE's
             k::ResStates st{};
             for (int i = 0; i < n_bank; ++i) st.st[i] = W.lp_bank + (size_t) i * TC;
             // (two queries a launch: the kernel takes at most three)
             k::attn_res(st, n_bank, Ly.lp_query, 2, T, C, 1e-6f, W.lp_msg, g_s);
             k::attn_res(st, n_bank, Ly.lp_query + (size_t) 2 * C, 2, T, C, 1e-6f, W.lp_msg + 2 * TC, g_s);
             msg = W.lp_msg;
+            if (tok_path) g_ttl.mark(TokTl::kMsg);
         }
         // (the drafter's taps: the stream at the start of layers 5, 11, .., 41 - and of a looped model's visits 5, 23
         // and 41, its mtp_config's target_layer_ids)
@@ -4250,7 +4722,12 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             if (tap >= 0)
                 CU(cudaMemcpyAsync(g_taps + (size_t) tap * g_taps_ld * C, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
         }
-        run_layer_attn(M, Ly, l, T, pos0, W.h, W.pos, nb, 0, W.r, W, msg);
+        if (tok_attn) {
+            run_token_attn(M, Ly, l, pos0, W.h, nb, W.r, W, msg);
+        } else {
+            run_layer_attn(M, Ly, l, T, pos0, W.h, W.pos, nb, 0, W.r, W, msg);
+            if (tok_path) ++g_tok_n.fallback, g_ttl.mark(TokTl::kOut);
+        }
         dump_f("blk." + std::to_string(vis) + ".attn_out", W.r, TC);
         if (l % c.block == 0) ++nb;
         // the MoE
@@ -4260,7 +4737,9 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             st.st[nb] = W.r;
             if (msg) {   // (its message gates the input before the norm)
                 k::attn_res(st, nb + 1, Ly.ffn_res_score, 1, T, C, 1e-6f, W.xq, g_s);
-                const k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
+                k::LoopGate gt{W.xq, msg + (size_t) 3 * TC, Ly.lp_down[3], Ly.lp_forget[3], Ly.lp_gain[3], W.xq};
+                if (tok_path && (g_tok_merge & 16))   // (IK2_TOK_MERGE & 16: the gate's exact 16-bit copies)
+                    gt.compact[0] = Ly.lp_bf[3][0], gt.compact[1] = Ly.lp_bf[3][1], gt.compact[2] = Ly.lp_bf[3][2];
                 loop_gates_chunk(W, &gt, 1, T, C, c.rank, 1e-6f);
                 k::rms_f16(W.xq, Ly.ffn_norm, T, C, c.eps, W.x16, W.xq, g_s);
             } else {
@@ -4272,7 +4751,14 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             }
         }
         g_pf.lap(g_pf.attn);
-        gemm16(Ly.router16, c.E, C, W.x16, T, W.rlog, c.E);
+        if (tok_path) g_ttl.mark(TokTl::kMoeNorm);
+        if (tok_path && g_tok_f32 >= 2) {   // (IK2_TOK_F32=2: the router over the norm's F32 row, as the resident path's)
+            k::mv_f16(Ly.router16, c.E, C, W.xq, W.rlog, g_s);
+            ++g_tok_n.router;
+        } else {
+            gemm16(Ly.router16, c.E, C, W.x16, T, W.rlog, c.E);
+        }
+        if (tok_path) g_ttl.mark(TokTl::kRouter);
         const int S = T * c.K;
         int* rtop = W.route_d;
         float* rw = (float*) (W.route_d + S);
@@ -4304,6 +4790,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         double& t_cpu = g_t_cpu_f[lane_q8 ? 1 : 0];
         const double t_up = lane_q8 ? g_t_up * (34.0 / 32.0) / (36.0 / 64.0) : g_t_up;   // (the blocks' bytes a value)
         if (cpu_lane) CU(cudaMemcpyAsync(W.x_h, W.xq, TC * 4, cudaMemcpyDeviceToHost, g_s));
+        if (tok_path) g_ttl.mark(TokTl::kRoute);
         if (T == 1 || g_rec) TL.lap(TL.launch_attn);
         const double tw0 = g_rec && T > 1 ? now() : 0;
         CU(cudaStreamSynchronize(g_s));
@@ -4311,6 +4798,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         if (T == 1 || g_rec) TL.lap(TL.sync_wait);
         const int* top = W.route_h;
         const float* w = (const float*) (W.route_h + S);
+        if (g_tok_picks_on) g_tok_picks.insert(g_tok_picks.end(), top, top + S);
         pop_count(l, top, S);
         EC.schedule.active = false;   // schedule policy only applies to the one-token CPU/cache path below
         g_pf.lap(g_pf.route);
@@ -4909,10 +5397,19 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     EC.copy_in(Ly, top[lazy[li]], (uint8_t*) where[lazy[li]], lst);
                 CU(cudaEventRecord(g_ring[lazy_seq % kRing], lst));
             }
-            k::moe_combine_f32(W.y32, pid, pwt, T, c.K, C, W.tmp, false, g_s);
-            g_pf.lap(g_pf.experts);
-            t_exp += now() - te0;
-            conv_res_rec(Ly, 3, W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h);
+            if (tok_path) g_ttl.mark(TokTl::kExperts);
+            if (tok_path && (g_tok_merge & 4)) {   // (IK2_TOK_MERGE & 4: the combine and its conv one launch)
+                k::moe_combine_conv(W.y32, pid, pwt, c.K, C, Ly.h_mlp, Ly.sc_mlp, W.r, W.h, g_s);
+                ++g_tok_n.combine;
+                g_pf.lap(g_pf.experts);
+                t_exp += now() - te0;
+            } else {
+                k::moe_combine_f32(W.y32, pid, pwt, T, c.K, C, W.tmp, false, g_s);
+                g_pf.lap(g_pf.experts);
+                t_exp += now() - te0;
+                conv_res_rec(Ly, 3, W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h);
+            }
+            if (tok_path) g_ttl.mark(TokTl::kCombine);
             g_pf.lap(g_pf.rest);
             if (T == 1 || g_rec) TL.lap(TL.tail);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
@@ -4923,6 +5420,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
     }
     run_head(M, T, all_logits, out_mode, nb, W.h, W, logits_out, argmax_out);
+    if (tok_path) g_ttl.end_token();
     if (T == 1 || g_rec) TL.lap(TL.head), ++TL.tokens, TL.inputs += T;
     if (&TL == &g_tlw && g_tl.on) g_tl.t = now();
 #undef W
@@ -5815,6 +6313,15 @@ int main(int argc, char** argv) {
     g_tl.on = getenv("IK2_TL") && std::atoi(getenv("IK2_TL"));
     g_tl.level = getenv("IK2_TL") ? std::atoi(getenv("IK2_TL")) : 0;
     g_tlw.on = g_tl.on, g_tlw.level = g_tl.level;
+    {   // (the token path, K1: run_token_attn)
+        auto num = [](const char* n) { return getenv(n) ? std::atoi(getenv(n)) : 0; };
+        g_tok_merge = num("IK2_TOK_MERGE"), g_tok_mma = num("IK2_TOK_MMA"), g_tok_f32 = num("IK2_TOK_F32");
+        g_tok_merge_set = getenv("IK2_TOK_MERGE") != nullptr, g_tok_mma_set = getenv("IK2_TOK_MMA") != nullptr;
+        g_tok_check = num("IK2_TOK_CHECK");
+        if (g_tok_merge < 0 || g_tok_merge > 31 || g_tok_mma < 0 || g_tok_mma > 2 || g_tok_f32 < 0 || g_tok_f32 > 2)
+            die("IK2_TOK_MERGE takes 0 .. 31, IK2_TOK_MMA and IK2_TOK_F32 0 .. 2");
+        g_tok_on = g_tok_merge || g_tok_mma || g_tok_f32;   // (IK2_TOK_CHECK's test: after the defaults, at load)
+    }
     g_flash = !(getenv("IK2_FLASH") && !std::atoi(getenv("IK2_FLASH")));
     g_mv = !getenv("IK2_MV") || std::atoi(getenv("IK2_MV"));
     g_group = !getenv("IK2_GROUP") || std::atoi(getenv("IK2_GROUP"));
@@ -6128,6 +6635,9 @@ int main(int argc, char** argv) {
 
     // (the cache path's defaults - g_fast_want known: the resident path keeps its own)
     if (!getenv("IK2_SUFFIX_ALT")) g_suffix_alt = !g_fast_want;   // (IK2_SUFFIX_ALT: on unless set)
+    if (!g_tok_merge_set && !g_fast_want && g_dense_q8) g_tok_merge = 31, g_tok_on = true;   // (IK2_TOK_MERGE)
+    // (IK2_TOK_MMA: 1 unless set - and unless IK2_TOK_MERGE=0 is: that is the way back to run_layer_attn as before)
+    if (!g_tok_mma_set && !g_fast_want && g_dense_q8 && !(g_tok_merge_set && g_tok_merge == 0)) g_tok_mma = 1, g_tok_on = true;
     // the dense weights
     const double t_dense = now();
     const size_t C = c.C, HD = (size_t) c.H * c.D, KD = (size_t) c.KV * c.D;
@@ -6313,7 +6823,9 @@ int main(int argc, char** argv) {
             static const char* mod[4] = {"attn", "k", "v", "mlp"};
             for (int m = 0; m < 4; ++m) {
                 const std::string p = b + "loop_" + mod[m] + "_";
-                const bool compact = g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"));
+                // (the cache path's token path too, IK2_TOK_MERGE & 16)
+                const bool compact =
+                    (g_fast_want && getenv("IK2_GATE_BF16") && atoi(getenv("IK2_GATE_BF16"))) || (g_tok_merge & 16);
                 const auto down = host_f32(S, p + "down.weight", (size_t)c.rank * 2 * C);
                 Ly.lp_down[m] = dev_f32(down);
                 if (compact) Ly.lp_bf[m][0] = exact_bf16(down);
@@ -6749,6 +7261,8 @@ int main(int argc, char** argv) {
         }
         W.lg_cap = attn_scratch_most(c, ctx, n_sm);
     }
+    if (g_tok_mma)   // (IK2_TOK_MMA: the token path's tensor-core partials, as many splits as fill the device once)
+        W.lg_cap = std::max(W.lg_cap, k::attn_decode_mma_scratch(c.H, g_mma_split));
     W.lg = work_alloc<float>(W.lg_cap, 72ULL << 20);
     W.blocks = work_alloc<float>((size_t)(c.n_layer / c.block + 1) * T_buf * C);
     W.x16 = work_alloc<uint16_t>(Tm * std::max(C, HD)), W.xk16 = work_alloc<uint16_t>(Tm * C),
@@ -7057,6 +7571,33 @@ int main(int argc, char** argv) {
             (size_t)(getenv("IK2_HEADROOM_MIB") ? std::max(0, atoi(getenv("IK2_HEADROOM_MIB"))) : 1536) << 20;
         g_kv_room = remaining > reserve ? remaining - reserve : 0;
     }
+    if (g_tok_on) {   // (the token path: the layers that qualify, from their shapes; any other runs run_layer_attn)
+        g_tok_ok.assign(c.n_layer, 0);
+        const bool one = n_gpu == 1 && g_parallel == 1 && !g_kv_managed && !g_tp && !g_ep && !g_fast && g_dense_q8;
+        bool rings = true;
+        for (const auto& Vi : M.V)
+            if (M.L[Vi.l].sliding && Vi.kv_cap < 16) rings = false;
+        g_tok_mma_ok = c.D == 128 && c.H % c.KV == 0 && c.H / c.KV <= 8 && rings;
+        int n_ok = 0;
+        for (int l = 0; l < c.n_layer && one; ++l) {
+            const Layer& Ly = M.L[l];
+            const bool mats = Ly.sliding ? Ly.wqkvrg.q8 != nullptr
+                                         : Ly.wqrg.q8 && Ly.wk.q8 && Ly.wv.q8 && Ly.sc_k_dyn16 && Ly.sc_v_dyn16;
+            g_tok_ok[l] = mats && Ly.wo.q8 && Ly.sink16 && Ly.router16 && Ly.dev == 0 && C % 128 == 0;
+            n_ok += g_tok_ok[l];
+        }
+        if (g_tok_mma && !g_tok_mma_ok) note("IK2_TOK_MMA: not this model's shape (D 128, H / KV <= 8): the scalar kernels");
+        std::printf("token path (IK2_TOK_MERGE=%d IK2_TOK_MMA=%d, %d splits, IK2_TOK_F32=%d): %d of %d layers%s\n",
+                    g_tok_merge, g_tok_mma, g_mma_split, g_tok_f32, n_ok, c.n_layer, one ? "" : " (not this setup: one GPU, one slot, IK2_DENSE=q8, the cache path)");
+        if (g_tl.level >= 3) g_ttl.init(c.n_visit);
+        // (one eligibility for every part of it - the merged messages, combine and gates and the F32 router as well
+        //  as run_token_attn: a setup that does not qualify runs none of them, whatever the switches say)
+        if (!one) g_tok_on = false;
+    }
+    // (IK2_TOK_CHECK: with the switches' defaults and the setup's eligibility resolved)
+    if (g_tok_check && !g_tok_on)
+        die("IK2_TOK_CHECK needs the token path: IK2_TOK_MERGE, IK2_TOK_MMA or IK2_TOK_F32 on this setup (one GPU, one "
+            "slot, IK2_DENSE=q8, the cache path)");
     // the caches' counters, summed over the GPUs
     auto ec_sum = [&](auto f) {
         double v = 0;
@@ -8231,6 +8772,7 @@ int main(int argc, char** argv) {
             in >> cmd;
             if (cmd == "QUIT") {
                 pop_dump();
+                tok_summary();
                 break;
             }
             // GENI: GEN with the request's pictures - "GENI <max_new> [key=value ...] <pictures file> <ids>", the file
@@ -9083,6 +9625,7 @@ int main(int argc, char** argv) {
         std::printf("IK2_KV_LEND: %d borrowed slots in use at the end; %llu taken back, %llu given\n", kv.on * kv.n_arr,
                     (unsigned long long) kv.taken, (unsigned long long) kv.given);
     }
+    tok_summary();
     if (g_tl.on && g_tl.tokens)
         std::printf("timeline, ms a token over %ld tokens: launching attention %.2f, waiting for the GPU %.2f, cache "
                     "decisions and copies %.2f, launching the hits %.2f, waiting for the CPU lane %.2f, tail %.2f, "

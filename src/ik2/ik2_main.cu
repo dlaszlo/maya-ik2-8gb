@@ -9093,8 +9093,14 @@ int main(int argc, char** argv) {
         //  repeats itself)
         const bool spec_on = drafter && (g_fast ? g_block : true);
         sctl.wmax = getenv("IK2_DRAFT_WIDTH") ? std::clamp(atoi(getenv("IK2_DRAFT_WIDTH")), 2, kBlockMax) : g_fast ? 5 : 8;
-        if (!g_fast) {   // (the controller's priors: measured on the cache path, RTX 4060 8 GB, 131072 context -
-                         //  a plain token 24.4 ms, a window of b inputs, the drafting's 8.5 ms with it)
+        // IK2_DRAFT_LEARN=1 (the cache path): no priors - the plain token's and each width's cost measured as the
+        // steps run (SpecCtl::learn), for a machine the priors below were not measured on
+        // (on by default on the cache path: measured on the machine the priors came from, the same speed or better -
+        //  round 3, the coding session's replay +1.5%; IK2_DRAFT_LEARN=0 takes the RTX 4060's priors)
+        sctl.learn = !g_fast && (getenv("IK2_DRAFT_LEARN") ? std::atoi(getenv("IK2_DRAFT_LEARN")) != 0 : true);
+        if (!g_fast && !sctl.learn) {   // (the controller's priors: measured on the cache path, RTX 4060 8 GB, 131072
+                                        //  context - a plain token 24.4 ms, a window of b inputs, the drafting's 8.5
+                                        //  ms with it)
             const double win[kBlockMax + 1] = {0, 0, 36.7, 41.3, 45.8, 49.7, 53.6, 57.2, 60.8};
             sctl.c_plain = 24.4e-3;
             for (int b = 2; b <= kBlockMax; ++b) sctl.c[b] = (win[b] + 8.5) * 1e-3;

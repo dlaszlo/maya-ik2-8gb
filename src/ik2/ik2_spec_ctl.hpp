@@ -152,20 +152,72 @@ struct SpecCtl {
         }
         return m;
     }
+    // learn (IK2_DRAFT_LEARN): no priors - the costs are this machine's, measured as the steps run.  A plain token's
+    // and a width's first time set its cost (then the moving averages as before); a width not run yet is costed
+    // optimistically - as the widest narrower one that has run (a window costs at least that) - so a width that would
+    // pay is tried once and then judged by its own time.  Before any time is known a drafting mode starts with a look's
+    // width and every other step is a plain token.
+    // Once two widths have run, a window's cost is a line in its width fitted to the recent windows (each window's
+    // weight decays 3% a window): one width's few, early or noisy times no longer price it alone, and a width not
+    // run for long is priced by the others' recent times.
+    // A plain token's time is measured before any comparison uses it (after a drafting mode's first look the next
+    // step is a plain token), it is never priced above the narrowest window (a window does a plain token's work and
+    // more: one slow first sample cannot make drafting look better for good), and while drafting keeps winning a plain
+    // token is taken again - after 16 windows, then 32, 64 ... up to kRefresh - weighed half, so a stale or one-off
+    // time is measured again soon (in the long run one step in 256 runs plain where drafting wins: about 0.1-0.2% of
+    // the tokens' time, by the window and plain costs here).
+    bool learn = false;
+    bool plain_known = false, known[kSpecBlockMax + 1] = {};
+    static constexpr int kRefresh = 256;
+    int since_plain = 0;      // (windows since the last plain token: learn)
+    int refresh_iv = 16;      // (windows before the next refresh: doubles up to kRefresh)
+    bool refresh = false;     // (the plain token choose() returned is a refresh)
+    double plain_cost() const {   // (learn: not above the narrowest window's cost)
+        if (!learn) return c_plain;
+        const double c2 = cost(2);
+        return c2 > 0 && known_any() ? std::min(c_plain, c2) : c_plain;
+    }
+    bool known_any() const {
+        for (int b = 2; b <= kSpecBlockMax; ++b)
+            if (known[b]) return true;
+        return false;
+    }
+    double f0 = 0, f1 = 0, f2 = 0, fy = 0, fxy = 0;   // (the fit's decayed sums: 1, b, b^2, t, b t)
+    double cost(int b) const {   // (a width's cost; learn: optimistic for one not run yet, 0 when nothing is known)
+        if (learn) {
+            const double den = f0 * f2 - f1 * f1;
+            if (den > 1e-3 * f0 * f0) {   // (two widths or more in the sums)
+                const double sl = (f0 * fxy - f1 * fy) / den, a = (fy - sl * f1) / f0;
+                return std::max(a + sl * b, 1e-4);
+            }
+        }
+        if (!learn || known[b]) return c[b];
+        for (int k = b - 1; k >= 2; --k)
+            if (known[k]) return c[k];
+        return plain_known ? c_plain : 0.0;
+    }
     int choose(int room) {   // room: the widest a step may be (1: plain)
         const int bmax = std::min(wmax, room);
         if (bmax < 2 || !allow) return 1;
         if (!adapt) return bmax;
         Mode& m = cur();
+        if (learn && !plain_known)   // (nothing measured yet: a drafting mode looks once, then a plain token's time)
+            return eager && !known_any() ? std::min(probe_w, bmax) : 1;
         const double a = std::min(0.98, (m.S + 0.5) / (m.S + m.F + 1.0));
         int best = 1;
-        double vb = 1.0 / c_plain;
+        double vb = 1.0 / plain_cost();
         for (int b = 2; b <= bmax; ++b) {
-            const double e = (1.0 - std::pow(a, b)) / (1.0 - a), v = e / c[b];
+            const double cb = cost(b);
+            if (cb <= 0) continue;
+            const double e = (1.0 - std::pow(a, b)) / (1.0 - a), v = e / cb;
             if (v > vb) vb = v, best = b;
         }
         if (best > 1) {
             m.probe_iv = probe;   // (drafting wins here: the next plain run is looked at soon again)
+            if (learn && since_plain >= refresh_iv) {   // (a plain token's time again)
+                refresh = true, refresh_iv = std::min(kRefresh, 2 * refresh_iv);
+                return 1;
+            }
             return best;
         }
         if (m.plain_run >= m.probe_iv) {   // (a look at the acceptance again)
@@ -177,12 +229,20 @@ struct SpecCtl {
     }
     void took_plain(double t) {
         Mode& m = cur();
-        c_plain = 0.9 * c_plain + 0.1 * t;
+        if (learn && plain_known) c_plain = std::min(c_plain, plain_cost());   // (a price above a window's let go)
+        c_plain = learn && !plain_known ? t : refresh ? 0.5 * c_plain + 0.5 * t : 0.9 * c_plain + 0.1 * t;
+        plain_known = true, refresh = false, since_plain = 0;
         ++plain, ++m.plain, ++m.plain_run;
     }
     void took_spec(int B, int acc, double t) {
         Mode& m = cur();
-        c[B] = 0.8 * c[B] + 0.2 * t;
+        c[B] = learn && !known[B] ? t : 0.8 * c[B] + 0.2 * t;
+        if (learn) {
+            const double d = 0.97;
+            f0 = d * f0 + 1, f1 = d * f1 + B, f2 = d * f2 + (double) B * B, fy = d * fy + t, fxy = d * fxy + B * t;
+        }
+        known[B] = true;
+        ++since_plain;
         m.S = decay * m.S + acc, m.F = decay * m.F + (acc < B - 1 ? 1 : 0);
         ++steps, drafted += B - 1, accepted += acc, ++hist[acc];
         ++m.steps, m.drafted += B - 1, m.accepted += acc;

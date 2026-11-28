@@ -154,7 +154,8 @@ struct Seg {
 
 // tokens a second: the segments in order, `rounds` times; the tracker (if any) sees every token
 template <class C>
-double run(C& ctl, ModeTrack* track, const std::vector<Seg>& segs, int rounds, uint64_t seed, int* mode_of = nullptr) {
+double run(C& ctl, ModeTrack* track, const std::vector<Seg>& segs, int rounds, uint64_t seed, int* mode_of = nullptr,
+           double kPlain = ::kPlain, const double* kWin = ::kWin) {
     std::mt19937_64 rng(seed);
     std::uniform_real_distribution<double> u(0, 1);
     double t = 0;
@@ -262,11 +263,79 @@ void test_controller() {
                 (unsigned long long) tool.steps, (unsigned long long) tool.plain);
 }
 
+// IK2_DRAFT_LEARN: no priors, the costs measured as the steps run - on this machine as good as the priors measured
+// here, and on another (a slower card whose windows cost relatively more, a faster one whose plain token is cheap)
+// at least as good as this machine's priors are there
+void test_learn() {
+    const std::vector<Seg> turn = {{{kModel, kThink}, 60, 0.45},
+                                   {{kEnd, kModel, 700, kTool}, 900, 0.82},
+                                   {{kEnd, kModel, kText}, 80, 0.45}};
+    struct Machine {
+        const char* name;
+        double plain, win[ik2::kSpecBlockMax + 1];
+    };
+    const Machine ms[3] = {
+        {"this machine", kPlain, {0, 0, kWin[2], kWin[3], kWin[4], kWin[5], kWin[6], kWin[7], kWin[8]}},
+        // (windows dearer against a plain token: a narrower bus, the experts' bytes a larger share)
+        {"windows dearer", 30e-3, {0, 0, 70e-3, 80e-3, 90e-3, 100e-3, 110e-3, 120e-3, 130e-3}},
+        // (a fast card with every expert of a window near: windows cheap against a plain token)
+        {"windows cheaper", 14e-3, {0, 0, 17e-3, 18.5e-3, 20e-3, 21.5e-3, 23e-3, 24.5e-3, 26e-3}}};
+    std::printf("IK2_DRAFT_LEARN, an agent's turns (tokens a second):\n");
+    for (const Machine& m : ms) {
+        double sp = 0, sl = 0;
+        const int kSeeds = 20;
+        for (int seed = 1; seed <= kSeeds; ++seed) {
+            SpecCtl p, l;
+            priors(p);   // (this machine's priors)
+            l.wmax = 8, l.learn = true;
+            ModeTrack tp = inkling_fixed(), tl = inkling_fixed();
+            sp += run(p, &tp, turn, 8, seed, nullptr, m.plain, m.win);
+            sl += run(l, &tl, turn, 8, seed, nullptr, m.plain, m.win);
+            for (int b = 2; b <= 8; ++b)   // (a width it ran: its own time)
+                if (l.known[b]) CHECK(std::fabs(l.c[b] - m.win[b]) < 1e-9);
+            CHECK(l.plain_known && std::fabs(l.c_plain - m.plain) < 1e-9);
+        }
+        std::printf("  %-16s priors %.1f, learned %.1f (%+.1f%%)\n", m.name, sp / kSeeds, sl / kSeeds,
+                    100.0 * (sl / sp - 1.0));
+        CHECK(sl > 0.99 * sp);   // (at least as good, within the simulation's noise)
+    }
+}
+
+// the review's two traps of the learning controller (round 3): a plain token 10 ms, a window 20 + 5 B ms, no draft ever
+// accepted - (a) an eager drafting mode before any plain time, (b) a first plain sample of 1000 ms
+void test_learn_traps() {
+    for (int trap = 0; trap < 2; ++trap) {
+        SpecCtl l;
+        l.learn = true, l.wmax = 8, l.eager = true, l.allow = true, l.mode = 0;
+        int first_plain = -1, wins_late = 0, plains = 0;
+        bool first = true;
+        for (int i = 0; i < 1000; ++i) {
+            const int b = l.choose(8);
+            if (b == 1) {
+                l.took_plain(trap == 1 && first ? 1.0 : 10e-3);
+                first = false, ++plains;
+                if (first_plain < 0) first_plain = i;
+            } else {
+                l.took_spec(b, 0, 20e-3 + 5e-3 * b);
+                if (i >= 100) ++wins_late;
+            }
+        }
+        std::printf("IK2_DRAFT_LEARN trap %c: first plain token at choice %d, %d plain tokens of 1000, %d windows after "
+                    "the first 100 choices, the plain price %.1f ms\n", trap ? 'b' : 'a', first_plain, plains, wins_late,
+                    l.c_plain * 1e3);
+        CHECK(first_plain >= 0 && first_plain <= 1);   // (measured at once)
+        CHECK(wins_late < 100);                       // (only the looks draft once the plain time is known)
+        CHECK(l.c_plain < 12e-3);
+    }
+}
+
 }  // namespace
 
 int main() {
     test_modes();
     test_controller();
+    test_learn();
+    test_learn_traps();
     std::printf(g_fail ? "FAILED (%d)\n" : "PASS\n", g_fail);
     return g_fail ? 1 : 0;
 }

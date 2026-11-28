@@ -1044,6 +1044,25 @@ bool allow_short_batch_products() {
 }
 uint16_t* g_w16 = nullptr;   // a matrix's FP16 decode for the prompt path's GEMMs (the largest of a layer's)
 size_t g_w16_n = 0;          // values it holds
+// IK2_W16_KEEP=1: a layer-major prompt pass whose scratch the cache lends keeps a visit's dense matrices' FP16 decodes
+// (a part of that scratch, g_w16k: every planar matrix of the largest layer) for the visit's later sub-chunks, so a
+// matrix is decoded once a visit instead of once a sub-chunk (the same values, the same GEMMs)
+bool g_w16k_on = false;
+size_t g_w16k_vals = 0;      // (the largest layer's planar matrices, values)
+uint16_t* g_w16k = nullptr;  // (the pass's: null outside one)
+size_t g_w16k_used = 0;
+std::vector<std::pair<const int8_t*, uint16_t*>> g_w16k_tab;   // (the visit's decodes so far)
+const uint16_t* w16k_get(const int8_t* q8, const uint16_t* q8d, size_t n) {
+    if (!g_w16k) return nullptr;
+    for (const auto& e : g_w16k_tab)
+        if (e.first == q8) return e.second;
+    if (g_w16k_used + n > g_w16k_vals) return nullptr;
+    uint16_t* w = g_w16k + g_w16k_used;
+    g_w16k_used += (n + 127) / 128 * 128;   // (256 bytes apart, as the buffers cuBLAS is given elsewhere)
+    k::decode_q8p_f16(q8, q8d, n, w, g_s);
+    g_w16k_tab.push_back({q8, w});
+    return w;
+}
 // Y [T][N] = X [T][K] . W^T: one token straight over the blocks (x32), more through an FP16 decode and a GEMM (x16).
 // A matrix larger than the decode buffer (the head: its few rows of logits) goes a token at a time over its blocks.
 void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y, int ldy) {
@@ -1107,8 +1126,15 @@ void matmul(const Mat& m, const float* x32, const uint16_t* x16, int T, float* Y
         for (int t = 0; t < T; ++t) mv1(m, x32 + (size_t) t * m.K, Y + (size_t) t * ldy);
         return;
     }
-    if (m.q8) k::decode_q8p_f16(m.q8, m.q8d, (size_t) m.N * m.K, g_w16, g_s);
-    else k::decode_f16(m.type, m.raw, (size_t) m.N * m.K, g_w16, g_s);
+    if (m.q8) {
+        if (const uint16_t* kept = w16k_get(m.q8, m.q8d, (size_t) m.N * m.K)) {   // (IK2_W16_KEEP)
+            gemm16(kept, m.N, m.K, x16, T, Y, ldy, 0.0f, 1.0f);
+            return;
+        }
+        k::decode_q8p_f16(m.q8, m.q8d, (size_t) m.N * m.K, g_w16, g_s);
+    } else {
+        k::decode_f16(m.type, m.raw, (size_t) m.N * m.K, g_w16, g_s);
+    }
     gemm16(g_w16, m.N, m.K, x16, T, Y, ldy, 0.0f, m.q8 ? 1.0f : m.scale);
 }
 
@@ -4921,8 +4947,10 @@ struct BigScratch {
     float* taps = nullptr;                         // (the drafter's: g_taps, g_taps_ld)
     int taps_ld = 0;
 };
-// the scratch of a T-token pass, carved from base (or only its size, base null)
-size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_t lg_have, Work* W, uint8_t* base) {
+// the scratch of a T-token pass, carved from base (or only its size, base null); keep: with IK2_W16_KEEP's room for
+// a visit's decoded matrices (never part of the pass's sizing: it does not change the pass length)
+size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_t lg_have, Work* W, uint8_t* base,
+                 bool keep = false) {
     const size_t C = c.C, F = c.F, S = (size_t) T * c.K, nblk = c.n_layer / c.block + 1;
     const size_t Tr = std::max<size_t>(64, T);
     size_t off = 0;
@@ -4959,6 +4987,8 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
     const size_t n_bank = c.n_pass > 1 ? (size_t) (c.core1 - c.core0) / c.block : 0;
     float* lp_pre = n_bank ? (float*) take(T * C * 4) : nullptr;
     float* lp_bank = n_bank ? (float*) take(n_bank * T * C * 4) : nullptr;
+    // a visit's dense matrices decoded once (IK2_W16_KEEP)
+    uint16_t* w16k = keep && g_w16k_on && g_w16k_vals ? (uint16_t*) take(g_w16k_vals * 2) : nullptr;
     // the drafter's taps of the pass's rows (IK2_TAPS16: in FP16)
     float* taps = g_taps ? (float*) take((size_t) (g_final_tap + 1) * T * C * (g_taps16_on ? 2 : 4)) : nullptr;
     if (W && base) {
@@ -4968,6 +4998,7 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
         if (new_gu) W->gu32 = gu32, W->qkv = gu32, W->lg16 = (uint16_t*) gu32, W->gu32_cap = (size_t) T * 2 * F * 4;
         if (new_lg) W->lg = lg, W->lg16 = lg16, W->lg_cap = lg_want;
         if (n_bank) W->lp_pre = lp_pre, W->lp_bank = lp_bank;
+        if (w16k) g_w16k = w16k, g_w16k_used = 0, g_w16k_tab.clear();
         if (taps) g_taps_ld = T, (g_taps16_on ? (void) (g_taps16 = (uint16_t*) taps) : (void) (g_taps = taps));
         W->blk_ld = (size_t) T;
         W->T_sup = T;
@@ -5023,7 +5054,20 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
         }
     }
     if (T == W.T_sup && !long_ctx) return W.T_sup;
-    const size_t bytes = T > W.T_sup ? big_carve(c, T, W.gu32_bytes, lg_want, W.lg_cap, nullptr, nullptr) : lg_bytes;
+    // (IK2_W16_KEEP: the decoded matrices' room only when it fits next to the pass sized without it - the passes are
+    //  the same with the switch on or off)
+    const bool keep = T > W.T_sup && g_w16k_on && g_w16k_vals &&
+                      big_carve(c, T, W.gu32_bytes, lg_want, W.lg_cap, nullptr, nullptr, true) <= avail;
+    if (getenv("IK2_SUP_DEBUG")) {   // (a measurement: the pass length and, for comparison, the one the decoded
+                                     //  matrices' room would give if it took part in the sizing as before)
+        int T_old = T;
+        if (g_w16k_on && g_w16k_vals)
+            while (T_old > W.T_sup && big_carve(c, T_old, W.gu32_bytes, lg_want, W.lg_cap, nullptr, nullptr, true) > avail)
+                T_old -= 256;
+        std::fprintf(stderr, "sup plan: %d tokens, pool %d lends %zu bytes, pass %d (keep %d), sized with the kept room %d\n",
+                     n, p, avail, T, (int) keep, std::max(T_old, W.T_sup));
+    }
+    const size_t bytes = T > W.T_sup ? big_carve(c, T, W.gu32_bytes, lg_want, W.lg_cap, nullptr, nullptr, keep) : lg_bytes;
     const int k = (int) ((bytes + P.slot_bytes - 1) / P.slot_bytes);
     CU(cudaStreamSynchronize(g_cs));
     if (g_ls) CU(cudaStreamSynchronize(g_ls));
@@ -5038,7 +5082,7 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     bs.lg = W.lg, bs.lg16 = W.lg16, bs.lg_cap = W.lg_cap;
     bs.lp_pre = W.lp_pre, bs.lp_bank = W.lp_bank, bs.taps = g_taps, bs.taps_ld = g_taps_ld;
     if (T > W.T_sup) {
-        big_carve(c, T, W.gu32_bytes, lg_want, W.lg_cap, &W, base);
+        big_carve(c, T, W.gu32_bytes, lg_want, W.lg_cap, &W, base, keep);
     } else {   // only the attention's scratch
         W.lg = (float*) base;
         W.lg16 = (uint16_t*) (base + (lg_want * 4 + 255) / 256 * 256);
@@ -5058,6 +5102,7 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
     W.blk_ld = bs.blk_ld, W.T_sup = bs.T_sup;
     W.lg = bs.lg, W.lg16 = bs.lg16, W.lg_cap = bs.lg_cap;
     W.lp_pre = bs.lp_pre, W.lp_bank = bs.lp_bank, g_taps = bs.taps, g_taps_ld = bs.taps_ld, g_taps16 = nullptr;
+    g_w16k = nullptr, g_w16k_tab.clear();
     EC.give_back(bs.pool);
     bs.pool = -1;
 }
@@ -5177,6 +5222,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const int l = M.V[vis].l;
         Layer& Ly = bind_visit(M, vis, slot);
         g_pf.start();
+        g_w16k_used = 0, g_w16k_tab.clear();   // (IK2_W16_KEEP: this visit's matrices)
         // A looped core's first pass keeps the stream it is given; a later one starts again from it and the blocks
         // before the core, and reads the pass before through messages (as forward()).
         if (c.n_pass > 1 && l == c.core0) {
@@ -6630,6 +6676,15 @@ int main(int argc, char** argv) {
     //  nothing, 675 s against round 2's 573 s; with one layer kept 162 s, the results as accurate. 0: the old reserve)
     g_sup_room = getenv("IK2_SUP_ROOM") ? std::atoi(getenv("IK2_SUP_ROOM")) != 0 : !g_fast_want;
     g_taps16_on = getenv("IK2_TAPS16") && std::atoi(getenv("IK2_TAPS16"));
+    g_w16k_on = getenv("IK2_W16_KEEP") ? std::atoi(getenv("IK2_W16_KEEP")) != 0 : !g_fast_want;   // (on unless set)
+    if (g_w16k_on && g_dense_q8)   // (the largest layer's planar matrices: what a visit's sub-chunks decode)
+        for (const Layer& Ly : M.L) {
+            size_t v = 0;
+            for (const Mat* m : {&Ly.wqkvrg, &Ly.wqrg, &Ly.wk_dyn, &Ly.wv_dyn, &Ly.wq, &Ly.wk, &Ly.wv, &Ly.wr, &Ly.wgate,
+                                 &Ly.wo})
+                if (m->q8) v += ((size_t) m->N * m->K + 127) / 128 * 128;
+            g_w16k_vals = std::max(g_w16k_vals, v);
+        }
     // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once); 0: none,
     // the prompt a chunk at a time through forward()
     if (getenv("IK2_SUP")) {
@@ -8611,7 +8666,10 @@ int main(int argc, char** argv) {
     if (T_sup > 0 && (n_gpu == 1 || dual()) && !all && (int) prompt.size() > 64) {
         BigScratch bs;
         const int T_pass = big_begin(M, g_dev[0].W, dev_cache(0), (int) prompt.size(), (int) prompt.size(), bs);
-        if (T_pass != T_sup) std::printf("prefill passes of %d tokens (scratch lent by the expert cache)\n", T_pass);
+        if (T_pass != T_sup)
+            std::printf("prefill passes of %d tokens (scratch lent by the expert cache%s)\n", T_pass,
+                        g_w16k_on && g_w16k_vals ? (g_w16k ? "; decoded matrices kept" : "; decoded matrices not kept")
+                                                 : "");
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += T_pass) {
             const int n = std::min(T_pass, (int) prompt.size() - p0);
             const bool last = p0 + n == (int) prompt.size();

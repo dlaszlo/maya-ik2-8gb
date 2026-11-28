@@ -4,8 +4,10 @@
 #include <immintrin.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 
 namespace ik2::cpu {
@@ -33,6 +35,53 @@ bool avx2_ok() {
 
 bool available() {
     return avx512_ok() || avx2_ok();
+}
+
+namespace {
+// (IK2_GSTAT / IK2_X_GSKIP, measurements: see gate_rows)
+std::atomic<unsigned long long> g_gst[2][8];   // [several inputs][bin]: rows
+constexpr float kGstEdges[7] = {1e-4f, 1e-3f, 3e-3f, 1e-2f, 3e-2f, 1e-1f, 3e-1f};
+bool gstat_on() {
+    static const bool on = getenv("IK2_GSTAT") && std::atoi(getenv("IK2_GSTAT"));
+    return on;
+}
+float gskip_thr() {
+    static const float t = getenv("IK2_X_GSKIP") ? (float) std::atof(getenv("IK2_X_GSKIP")) : 0.0f;
+    return t;
+}
+// a row block's gate factors |gcap tanh(gs / gcap) sigmoid(gs)| (gs = g sg), the largest over the job's inputs:
+// counted by size (IK2_GSTAT), and below IK2_X_GSKIP's threshold the row's h is 0 for every input
+void gate_rows(const ExpertJob& J, int r0, int r1, int ni, size_t ld) {
+    unsigned long long cnt[8] = {};
+    const float thr = gskip_thr();
+    for (int r = r0; r < r1; ++r) {
+        float m = 0;
+        for (int q = 0; q < ni; ++q) {
+            const float gs = J.g[q * ld + r] * J.sg;
+            m = std::max(m, std::fabs(J.gcap * std::tanh(gs / J.gcap) / (1.0f + std::exp(-gs))));
+        }
+        int b = 0;
+        while (b < 7 && m >= kGstEdges[b]) ++b;
+        ++cnt[b];
+        if (thr > 0 && m < thr)
+            for (int q = 0; q < ni; ++q) J.h[q * ld + r] = 0.0f;
+    }
+    for (int b = 0; b < 8; ++b)
+        if (cnt[b]) g_gst[ni > 1][b].fetch_add(cnt[b], std::memory_order_relaxed);
+}
+}  // namespace
+
+void gstat_print() {
+    if (!gstat_on() && gskip_thr() <= 0) return;
+    for (int k = 0; k < 2; ++k) {
+        unsigned long long n = 0;
+        for (int b = 0; b < 8; ++b) n += g_gst[k][b].load();
+        if (!n) continue;
+        std::printf("IK2_GSTAT %s: %llu rows; gate factor below 1e-4 / 1e-3 / 3e-3 / 1e-2 / 3e-2 / 1e-1 / 3e-1:", k ? "jobs of several inputs (the largest)" : "one input", n);
+        unsigned long long acc = 0;
+        for (int b = 0; b < 7; ++b) acc += g_gst[k][b].load(), std::printf(" %.4f", (double) acc / n);
+        std::printf("%s\n", gskip_thr() > 0 ? " (IK2_X_GSKIP on: those below it zeroed)" : "");
+    }
 }
 
 namespace {
@@ -654,6 +703,7 @@ void Pool::work() {
                 for (int q = 0; q < ni; ++q)
                     activation(J.g + q * ld + r0, J.u + q * ld + r0, J.h + q * ld + r0, r1 - r0, J.sg, J.su, J.gcap,
                                J.ucap);
+                if (gstat_on() || gskip_thr() > 0) gate_rows(J, r0, r1, ni, ld);   // (measurements)
                 J.done_a.fetch_add(1, std::memory_order_release);
                 took = true;
             }

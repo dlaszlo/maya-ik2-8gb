@@ -77,5 +77,7 @@ struct ExpertJob {
     std::atomic<int> next_a{0}, done_a{0}, next_b{0}, done_b{0};
 };
 void post_expert(Pool& pool, ExpertJob* job, int C, int F, float gcap, float ucap);
+/// IK2_GSTAT / IK2_X_GSKIP (measurements): the CPU lane's rows by their gate factor, printed (nothing without them).
+void gstat_print();
 
 }  // namespace ik2::cpu

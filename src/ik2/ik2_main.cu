@@ -398,6 +398,8 @@ double& g_t_cpu = g_t_cpu_f[0];
 bool g_cpu_q8 = false;                     // IK2_CPU_Q8=1: Q8_0 experts on the CPU lane too
 double g_t_up = 0.36e-3;   // seconds an expert: the link's (an RTX 4060's PCIe 4.0 x8; IK2_UP_MS=auto: timed at load)
 bool g_up_auto = false;
+bool g_x_cpu_take = false;
+unsigned long long g_x_taken = 0;   // (IK2_X_CPU_TAKE, P5: a plain token's visit without CPU work gives the CPU one expert)
 uint64_t g_n_cpu = 0, g_n_wait = 0;
 double g_cpu_busy = 0;   // the CPU lane's batches: their time in all, how many
 long g_cpu_batches = 0;
@@ -5434,6 +5436,13 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                 W.seen_stamp[e] = stp;
                 W.seen_late[e] = late[i];
             }
+            if (g_x_cpu_take && T == 1 && cpu_lane) {   // (IK2_X_CPU_TAKE: no CPU work here - the lightest hit goes there)
+                int any = 0, j = -1;
+                for (int i = 0; i < S; ++i) any += late[i] != 0;
+                for (int i = 0; i < S && !any; ++i)
+                    if (late[i] == 0 && (j < 0 || w[i] < w[j])) j = i;
+                if (!any && j >= 0) late[j] = 2, ++g_x_taken;
+            }
             int nh = 0, nw = 0;
             for (int i = 0; i < S; ++i) nh += late[i] == 0, nw += late[i] == 1;
             if (n_fit_cand > 0 && g_lazy_pick && g_lazy_fit <= 0) {   // (IK2_LAZY_PICK: the most wanted first)
@@ -6840,6 +6849,7 @@ int main(int argc, char** argv) {
     if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")) && ik2::cpu::available() && threads > 1 && n_gpu == 1)
         g_pool = new ik2::cpu::Pool(threads - 1);
     if (getenv("IK2_CPU_Q8")) g_cpu_q8 = std::atoi(getenv("IK2_CPU_Q8")) != 0;
+    g_x_cpu_take = getenv("IK2_X_CPU_TAKE") && std::atoi(getenv("IK2_X_CPU_TAKE"));
     if (getenv("IK2_UP_MS")) {
         g_up_auto = std::string(getenv("IK2_UP_MS")) == "auto";
         if (!g_up_auto) g_t_up = std::atof(getenv("IK2_UP_MS")) * 1e-3;
@@ -10071,9 +10081,12 @@ int main(int argc, char** argv) {
         std::printf("); drafting %.1f ms a step, verifying %.1f ms\n", t_draft * 1e3 / n_steps, t_verify * 1e3 / n_steps);
     }
     cov_write();
-    if (g_pool)
+    if (g_pool) {
+        if (g_x_cpu_take) std::printf("IK2_X_CPU_TAKE: %llu experts taken from the GPU\n", g_x_taken);
+        ik2::cpu::gstat_print();
         std::printf("CPU lane: %d threads, %llu experts computed on the CPU (%.2f ms each at the end), %llu waited for\n",
                     g_pool->size(), (unsigned long long) g_n_cpu, g_t_cpu * 1e3, (unsigned long long) g_n_wait);
+    }
     if (g_pool && g_cpu_batches)
         std::printf("CPU lane batches: %ld, %.1f us each, Q8_0 %.2f ms a job; %llu lazy copies; %llu misses left out, %llu "
                     "admissions refused\n", g_cpu_batches, g_cpu_busy / g_cpu_batches * 1e6, g_t_cpu_f[1] * 1e3,

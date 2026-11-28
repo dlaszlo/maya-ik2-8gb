@@ -396,7 +396,8 @@ ik2::cpu::Pool* g_pool = nullptr;
 double g_t_cpu_f[2] = {0.5e-3, 1.0e-3};   // seconds an expert on the pool, NVFP4 and Q8_0 (measured as it runs)
 double& g_t_cpu = g_t_cpu_f[0];
 bool g_cpu_q8 = false;                     // IK2_CPU_Q8=1: Q8_0 experts on the CPU lane too
-double g_t_up = 0.36e-3;   // seconds an expert: the pool's (measured as it runs), the link's
+double g_t_up = 0.36e-3;   // seconds an expert: the link's (an RTX 4060's PCIe 4.0 x8; IK2_UP_MS=auto: timed at load)
+bool g_up_auto = false;
 uint64_t g_n_cpu = 0, g_n_wait = 0;
 double g_cpu_busy = 0;   // the CPU lane's batches: their time in all, how many
 long g_cpu_batches = 0;
@@ -6839,7 +6840,11 @@ int main(int argc, char** argv) {
     if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")) && ik2::cpu::available() && threads > 1 && n_gpu == 1)
         g_pool = new ik2::cpu::Pool(threads - 1);
     if (getenv("IK2_CPU_Q8")) g_cpu_q8 = std::atoi(getenv("IK2_CPU_Q8")) != 0;
-    if (getenv("IK2_UP_MS")) g_t_up = std::atof(getenv("IK2_UP_MS")) * 1e-3;
+    if (getenv("IK2_UP_MS")) {
+        g_up_auto = std::string(getenv("IK2_UP_MS")) == "auto";
+        if (!g_up_auto) g_t_up = std::atof(getenv("IK2_UP_MS")) * 1e-3;
+    } else
+        g_up_auto = true;   // (unset: timed at load, with the CPU lane - 0.36 ms was an RTX 4060's PCIe 4.0 x8)
     g_cpu_lazy = !getenv("IK2_CPU_LAZY") || std::atoi(getenv("IK2_CPU_LAZY"));
     g_lazy_cpu = getenv("IK2_LAZY_CPU") && std::atoi(getenv("IK2_LAZY_CPU"));
     g_lazy_max = getenv("IK2_LAZY_MAX") ? std::atoi(getenv("IK2_LAZY_MAX")) : 0;
@@ -7764,6 +7769,31 @@ int main(int argc, char** argv) {
             for (int l : visits) ++g_refill_nvis[l];
             g_refill_pend.assign(c.n_layer, {});
         }
+    }
+    if (d == 0 && g_up_auto && g_pool && !EC.pools.empty()) {   // (IK2_UP_MS=auto: layer 0's experts copied into its pool's first
+                                                       //  slot - none is in use yet - and timed; the median of 8)
+        const auto& P0 = EC.pools[EC.layer_pool[0]];
+        cudaEvent_t e0, e1;
+        CU(cudaEventCreate(&e0));
+        CU(cudaEventCreate(&e1));
+        std::vector<float> ms;
+        const uint64_t b0 = EC.bytes_up;
+        for (int i = 0; i < 9; ++i) {
+            CU(cudaEventRecord(e0, g_cs));
+            EC.copy_in(M.L[0], i % c.E, P0.data, g_cs);
+            CU(cudaEventRecord(e1, g_cs));
+            CU(cudaEventSynchronize(e1));
+            float t = 0;
+            CU(cudaEventElapsedTime(&t, e0, e1));
+            if (i) ms.push_back(t);   // (the first warms the link)
+        }
+        EC.bytes_up = b0;
+        CU(cudaEventDestroy(e0));
+        CU(cudaEventDestroy(e1));
+        std::sort(ms.begin(), ms.end());
+        g_t_up = ms[ms.size() / 2] * 1e-3;
+        std::printf("IK2_UP_MS=auto: an expert's copy %.3f ms on this link (%.1f MiB, %.1f GiB/s)\n", g_t_up * 1e3,
+                    P0.slot_bytes / 1048576.0, P0.slot_bytes / g_t_up / 1073741824.0);
     }
     std::printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
                 EC.pools.size(), EC.total_bytes() / 1073741824.0, now() - t_start);

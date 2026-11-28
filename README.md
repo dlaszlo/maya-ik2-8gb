@@ -8,11 +8,11 @@ Measured on one machine (an RTX 4060 8 GB, an i5-12500, 64 GB of DDR4), with the
 |---|---:|---:|
 | A 16,384-token prompt, with the drafter (s) | 87.60 | 11.87 |
 | A 124,943-token prompt, with the drafter (s) | 701.32 | 163.07 |
-| The replay of a recorded coding session, with the drafter (tok/s) | 70.93 | 85.78 |
-| A request that copies a function of a file it read into an edit call, with the drafter (tok/s) | 104.39 | 144.48 |
+| The replay of a recorded coding session, with the drafter (tok/s) | 70.93 | 79.46* |
+| A request that copies a function of a file it read into an edit call, with the drafter (tok/s) | 104.39 | 129.37* |
 | Plain tokens at a 7,785-token context, without the drafter (tok/s) | 40.92 | 46.63 |
 
-On the same machine the original project's 8 GB settings decode plain tokens at an ~8k context at 22.18 tok/s, this fork's at 47.20 (a separate measurement of the same workload).
+Rows marked * were measured without the window steering (`IK2_X_WIN_STEER`, off by default), three alternating runs each, with the program before the last review fixes (which do not touch these paths except the drafting controller's periodic plain-token check, about 0.1-0.2%). On the same machine the original project's 8 GB settings decode plain tokens at an ~8k context at 22.18 tok/s, this fork's at 47.20 (a separate measurement of the same workload).
 
 ## Start here
 
@@ -47,7 +47,7 @@ python tools/strata_tokenizer.py --gguf models/Inkling-2-Mini-UD-Q4_K_XL.gguf --
   --chat-template tools/ik2/chat_template.jinja --check
 ```
 
-**4. The settings.** [`docs/inkling2-mini/ik2-mini-8gb.json`](docs/inkling2-mini/ik2-mini-8gb.json) is the setting with the drafter (the one for coding), [`ik2-mini-8gb-nodraft.json`](docs/inkling2-mini/ik2-mini-8gb-nodraft.json) the same without it. To leave the model's routing as it computes it, set `"IK2_X_CACHE_BIAS": "0"` and `"IK2_X_WIN_STEER": "0"` in `env`, at a cost in speed (measured in the guide).
+**4. The settings.** [`docs/inkling2-mini/ik2-mini-8gb.json`](docs/inkling2-mini/ik2-mini-8gb.json) is the setting with the drafter (the one for coding), [`ik2-mini-8gb-nodraft.json`](docs/inkling2-mini/ik2-mini-8gb-nodraft.json) the same without it. To leave the model's routing as it computes it, set `"IK2_X_CACHE_BIAS": "0"` in `env`, at a cost in speed (measured in the guide); the window steering (`IK2_X_WIN_STEER`) is off unless set.
 
 **5. Start and try.** The server loads the model in about a quarter of a minute. It then serves a chat page at `http://127.0.0.1:8093/` and an OpenAI-compatible API under `/v1`, and prints the speed after every answer.
 

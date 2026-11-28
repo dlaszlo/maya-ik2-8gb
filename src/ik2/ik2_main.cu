@@ -5157,11 +5157,11 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
         }
         // (IK2_X_WIN_STEER=beta: a verify window's rows routed in order, each leaning by beta towards the experts the
         //  rows before it picked - never towards a later row's)
-        //  On by default (0.1) on the cache path only - round 3: faster on every task 1 workload with windows, the
-        //  deviation on code and prose within the runs' spread; set, it applies wherever windows run (the resident
-        //  path's too); IK2_X_WIN_STEER=0: the plain router as before)
+        //  Off by default (0: the plain router): it makes the windows' tokens faster, but on a real coding task the
+        //  model made more corrections and the task was not faster.  Set (e.g. 0.1), it applies wherever windows
+        //  run (the resident path's too))
         static const float win_steer_env = getenv("IK2_X_WIN_STEER") ? (float) std::atof(getenv("IK2_X_WIN_STEER")) : -1.0f;
-        const float win_steer = win_steer_env >= 0 ? win_steer_env : g_fast ? 0.0f : 0.1f;
+        const float win_steer = win_steer_env >= 0 ? win_steer_env : 0.0f;
         if (win_steer > 0 && g_rec && T > 1 && c.E <= 512) {
             k::route_steer(W.rlog, route_bias, T, c.E, c.K, c.route_scale, win_steer, rtop, rw, g_s);
             if (getenv("IK2_STEER_CHECK")) steer_check(W.rlog, route_bias, T, c.E, c.K, c.route_scale, win_steer, rtop, rw);

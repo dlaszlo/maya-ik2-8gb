@@ -190,7 +190,7 @@ The limits on that laptop, with the original settings: the CPU computes a miss a
 - Long prompts in layer-major passes that borrow cache slots, keep a visit's decoded matrices and fill the slots back with the experts the prompt picked most.
 - A plain token's attention through the fused launches and the tensor cores (`IK2_TOK_MERGE`, `IK2_TOK_MMA`).
 - Background copies chosen by how many of a call's tokens picked the expert (`IK2_LAZY_PICK`).
-- A verify window's rows routed in order, each leaning towards the experts the earlier rows picked (`IK2_X_WIN_STEER`).
+- A verify window's rows routed in order, each leaning towards the experts the earlier rows picked (`IK2_X_WIN_STEER`, off by default: see below).
 - Values the engine now measures or reads on the machine it runs on: the number of threads, an expert's copy time (when `IK2_UP_MS` is not set), the CPU lane's kernels and their L1 blocking, the idle workers' wait, and the drafting controller's step times.
 
 [SETTINGS.md](SETTINGS.md) has each switch, its default, its way back and its measurements.
@@ -205,22 +205,22 @@ An RTX 4060 8 GB (PCIe 4.0 x8), an i5-12500 (6 cores, AVX2, no AVX-512) and 64 G
 | A 16,384-token prompt, with the drafter (s) | 87.60 | 11.87 | -86.4% |
 | A 62,158-token prompt, with the drafter (s) | 338.98 | 52.92 | -84.4% |
 | A 124,943-token prompt, with the drafter (s) | 701.32 | 163.07 | -76.7% |
-| The replay of a recorded coding session (9 requests, 6,645 tokens forced), with the drafter (tok/s) | 70.93 | 85.78 | +20.9% |
-| Generation after a 16,384-token prompt, with the drafter (tok/s) | 27.07 | 32.96 | +21.8% |
-| A request that copies a function of a file it read into an edit call (1,051 tokens forced), with the drafter (tok/s) | 104.39 | 144.48 | +38.4% |
-| The same request without the drafter (tok/s) | 68.90 | 134.52 | +95.2% |
-| A recorded edit request (982 tokens forced), copy windows, without the drafter (tok/s) | 74.06 | 86.10 | +16.3% |
-| A recorded request that writes a new program (4,448 tokens forced), copy windows, without the drafter (tok/s) | 45.18 | 51.26 | +13.5% |
+| The replay of a recorded coding session (9 requests, 6,645 tokens forced), with the drafter (tok/s) | 70.93 | 79.46* | +12.0% |
+| Generation after a 16,384-token prompt, with the drafter (tok/s) | 27.07 | 29.73* | +9.8% |
+| A request that copies a function of a file it read into an edit call (1,051 tokens forced), with the drafter (tok/s) | 104.39 | 129.37* | +23.9% |
+| The same request without the drafter (tok/s) | 68.90 | 125.89* | +82.7% |
+| A recorded edit request (982 tokens forced), copy windows, without the drafter (tok/s) | 74.06 | 83.80* | +13.2% |
+| A recorded request that writes a new program (4,448 tokens forced), copy windows, without the drafter (tok/s) | 45.18 | 51.06* | +13.0% |
 | Plain tokens at a 7,785-token context (300 forced), without the drafter or windows (tok/s) | 40.92 | 46.63 | +14.0% |
 | Plain tokens at a 62,158-token context (300 forced), without the drafter or windows (tok/s) | 30.92 | 39.60 | +28.1% |
 
-The two plain-token rows were measured with the build before its last three default changes (`IK2_SUP_ROOM`, `IK2_RNG_POS`, `IK2_X_WIN_STEER`), none of which acts on a plain token.
+Rows marked * were measured without the window steering (`IK2_X_WIN_STEER`, off by default), as the off side of a same-day alternating comparison, three runs each, with the program before the last review fixes; those do not touch these paths except the drafting controller's periodic plain-token check (about 0.1-0.2%). The two plain-token rows were measured with the build before its last two default changes (`IK2_SUP_ROOM`, `IK2_RNG_POS`) and without the steering, none of which acts on a plain token.
 
 The whole way on the same machine, each state with its own settings (d79c829 had no drafter yet):
 
 | Workload | the original project (27daec5, its 8 GB settings) | the fork at d79c829 | the fork at c99ba3d | now |
 |---|---:|---:|---:|---:|
-| The replay of the recorded coding session (tok/s) | cannot run it (no forced-token replay) | 42.87 | 70.93 | 85.78 |
+| The replay of the recorded coding session (tok/s) | cannot run it (no forced-token replay) | 42.87 | 70.93 | 79.46* |
 | Plain tokens at an ~8k context (tok/s) | 22.18 | 41.22 | 41.23 | 47.20 |
 | A 16,000-token prompt (s) | 86.75 | 86.50 | 86.86 | 11.74 |
 | A 62,158-token prompt (s) | cannot run it (16K context) | 338.98 | 338.98 | 53.30 |
@@ -260,8 +260,8 @@ All of the above was measured on the one machine named above. Not run:
 
 Two switches change which experts the model routes to, and so its output beyond rounding:
 
-- `IK2_X_CACHE_BIAS=0.1` (in the file) makes the router prefer the experts in VRAM. `"IK2_X_CACHE_BIAS": "0"` (or leaving the line out) turns it off. Measured without the drafter, on forced tokens with copy windows, before the window steering was on by default: the recorded edit request 82.64 -> 62.10 tok/s, the request that writes a new program 50.96 -> 42.53, Hungarian prose 47.54 -> 40.28. The KL against the deterministic mode falls with it from 0.0011 to 0.0003 on the edit request, from 0.0093 to 0.0043 on the new program and from 0.0297 to 0.0076 on prose.
-- `IK2_X_WIN_STEER` (the engine's default on the cache path is 0.1; the file does not set it) leans a verify window's rows towards the experts its earlier rows picked. `"IK2_X_WIN_STEER": "0"` in `env` turns it off. Turned off, with the cache bias 0.1: the coding session's replay with a recorded schedule 80.13 -> 74.93 tok/s, its adaptive replay with the drafter 85.73 -> 78.50, the request that copies a function into an edit call, with the drafter, 143.41 -> 129.54, generation after a 16k prompt with the drafter 32.98 -> 29.92. Its KL against the deterministic mode stayed within the spread of runs without it (on the edit request 0.0011 with it, 0.0012 without).
+- `IK2_X_CACHE_BIAS=0.1` (in the file) makes the router prefer the experts in VRAM. `"IK2_X_CACHE_BIAS": "0"` (or leaving the line out) turns it off. Measured without the drafter, on forced tokens with copy windows, with the window steering off: the recorded edit request 82.64 -> 62.10 tok/s, the request that writes a new program 50.96 -> 42.53, Hungarian prose 47.54 -> 40.28. The KL against the deterministic mode falls with it from 0.0011 to 0.0003 on the edit request, from 0.0093 to 0.0043 on the new program and from 0.0297 to 0.0076 on prose.
+- `IK2_X_WIN_STEER` leans a verify window's rows towards the experts its earlier rows picked. It is off by default; `"IK2_X_WIN_STEER": "0.1"` in `env` turns it on. With the cache bias 0.1, 0.1 gives +7% on the coding session's replay with a recorded schedule (74.93 -> 80.13 tok/s), 78.50 -> 85.73 on its adaptive replay with the drafter, 129.54 -> 143.41 on the request that copies a function into an edit call and 29.92 -> 32.98 on generation after a 16k prompt, and its KL against the deterministic mode stayed within the spread of runs without it (on the edit request 0.0011 with it, 0.0012 without). But on a real coding task through a coding agent (writing a small game, 26 runs each way) the task was not faster: the games worked in 23 of 26 runs both ways, the model changed its first version of the file 1.96 times a run against 1.19 (p = 0.04) and took 89.3 s of model time against 82.1 (p = 0.25), while its tokens came 8% faster. The replays feed a fixed token sequence and cannot show the extra repair steps.
 
 ## How it works
 

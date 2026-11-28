@@ -1,7 +1,8 @@
 # 128K cache optimization experiment
 
-Base: `62688c7` on `avx2-cpu-lane`. The local original repository is
-`/home/dlaszlo/maya-inkling-mini`. This checkout is an independent copy.
+Base: `62688c7` on `avx2-cpu-lane`. `build.sh` builds for the machine it runs on (the CUDA architecture, toolkit
+and compiler from `IK2_CUDA_ARCH`, `IK2_CUDA_ROOT`, `IK2_CXX`; see its header); `benchmark.py` finds the models
+under `IK2_LOCAL` (default `~/local-ai`).
 
 `IK2_CACHE_POLICY=schedule` adds a decode-only admission and eviction policy.
 It estimates each expert's selection probability using an exponential moving

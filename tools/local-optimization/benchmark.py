@@ -12,7 +12,7 @@ import subprocess
 import tempfile
 
 ROOT = Path(__file__).resolve().parents[2]
-LOCAL = Path('/home/dlaszlo/local-ai')
+LOCAL = Path(os.environ.get('IK2_LOCAL', str(Path.home() / 'local-ai')))   # (the models and the venv: IK2_LOCAL)
 
 def parse_log(text):
     m = re.search(r'^generation: (\d+) tokens in ([\d.]+) s \(([\d.]+) tok/s\)', text, re.M)

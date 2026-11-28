@@ -5031,7 +5031,32 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     }
     if (p < 0) return W.T_sup;
     const auto& P = EC.pools[p];
-    const size_t avail = (size_t) k_max * P.slot_bytes;
+    // How much to lend: every expert of the pool's layers not in the cache streams in again each pass, and the
+    // slots lent come back empty (refilled at the end).  With few experts cached (a small card) lending all that can
+    // be lent - the fewest passes - is also the fewest copies; with most of them cached (a large card) a long pass
+    // would evict experts that each later pass then copies.  So the lending (all, 3/4, 1/2, 1/4 of it, or none) with the fewest
+    // copies: passes x (the pool's experts not cached once the slots are lent) + the slots refilled.  The ties to the
+    // most.  (The attention's scratch, taken out of it when lg_want is not 0, keeps the old rule: all.)
+    // IK2_SUP_LEND=max: always all, as before.
+    int k_use = k_max;
+    static const bool lend_max = getenv("IK2_SUP_LEND") && std::string(getenv("IK2_SUP_LEND")) == "max";
+    int lend_ext = 0;
+    if (EC.kv.pool == p) lend_ext = std::min(EC.kv.on, EC.kv_levels_for(ctx_end, 0)) * EC.kv.n_arr;
+    if (!lend_max && lg_want == 0 && n > W.T_sup) {
+        const size_t per_tok = big_carve(c, 1 << 14, W.gu32_bytes, 0, 0, nullptr, nullptr) >> 14;
+        const long pool_e = (long) P.n_layers * c.E, cached = std::min(pool_e, (long) P.n_active + lend_ext);
+        double best = -1;
+        for (int f = 4; f >= 0; --f) {   // (f 0: lend nothing - a warm cache that holds the layers already)
+            const int kk = (int) ((long) k_max * f / 4);
+            if (kk <= 0 && f > 0) continue;
+            const long t = std::min<long>(W.T_host, (long) ((size_t) kk * P.slot_bytes / (per_tok + 1)));
+            const long T_f = std::max<long>(W.T_sup, t);
+            const long passes = (n + T_f - 1) / T_f;
+            const double cost = (double) passes * (double) (pool_e - std::max(0L, cached - kk)) + kk;
+            if (best < 0 || cost < best) best = cost, k_use = kk;
+        }
+    }
+    const size_t avail = (size_t) k_use * P.slot_bytes;
     // (the attention's scratch takes at most a quarter of it: a small card has no room for 256 queries a step against
     //  a long context, and longer passes save more copies than its fewer, larger GEMMs save time)
     auto lg_bytes_of = [](size_t f) { return (f * 4 + 255) / 256 * 256 + f * 2 + 256; };
@@ -5064,8 +5089,9 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
         if (g_w16k_on && g_w16k_vals)
             while (T_old > W.T_sup && big_carve(c, T_old, W.gu32_bytes, lg_want, W.lg_cap, nullptr, nullptr, true) > avail)
                 T_old -= 256;
-        std::fprintf(stderr, "sup plan: %d tokens, pool %d lends %zu bytes, pass %d (keep %d), sized with the kept room %d\n",
-                     n, p, avail, T, (int) keep, std::max(T_old, W.T_sup));
+        std::fprintf(stderr, "sup plan: %d tokens, pool %d lends %zu bytes (%d of %d slots that can be), pass %d (keep %d), "
+                     "sized with the kept room %d\n",
+                     n, p, avail, k_use, k_max, T, (int) keep, std::max(T_old, W.T_sup));
     }
     const size_t bytes = T > W.T_sup ? big_carve(c, T, W.gu32_bytes, lg_want, W.lg_cap, nullptr, nullptr, keep) : lg_bytes;
     const int k = (int) ((bytes + P.slot_bytes - 1) / P.slot_bytes);

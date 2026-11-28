@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
@@ -620,7 +621,8 @@ constexpr int kRowsA = 32, kRowsB = 64;   // rows a block: of gate and up (with 
 // which wakes it within a microsecond; the OS caps one wait (umwait_control/max_time, ~30 us).
 bool waitpkg_ok() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
-    static const bool ok = __builtin_cpu_supports("waitpkg");
+    // (IK2_CPU_UMWAIT=0: PAUSE even where UMWAIT is there - how a CPU without WAITPKG waits, measured on one with it)
+    static const bool ok = __builtin_cpu_supports("waitpkg") && !(getenv("IK2_CPU_UMWAIT") && !atoi(getenv("IK2_CPU_UMWAIT")));
     return ok;
 #else
     return false;
@@ -643,8 +645,15 @@ Pool::Pool(int n) {
             for (;;) {
                 // spin a while before sleeping: an expert's rows come ~1 ms apart, a wake-up costs tens of us
                 const bool uw = waitpkg_ok();
+                // (without UMWAIT, PAUSE for IK2_CPU_SPIN_US, 4000 by default - by the clock: a PAUSE takes 10 to
+                //  140 cycles from one CPU generation to the next, so a count of them is no time)
+                static const long spin_ns = (getenv("IK2_CPU_SPIN_US") ? std::max(0L, atol(getenv("IK2_CPU_SPIN_US"))) : 4000L) * 1000L;
+                const auto t_spin = std::chrono::steady_clock::now();
+                bool spinning = true;
                 for (int spin = 0; epoch_.load(std::memory_order_acquire) == seen && !stop_.load(); ++spin) {
-                    if (spin < (uw ? 128 : 1 << 16)) {   // (~4 ms either way)
+                    if (!uw && spinning && (spin & 255) == 255)
+                        spinning = std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t_spin).count() < spin_ns;
+                    if (uw ? spin < 128 : spinning) {   // (~4 ms either way)
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
                         if (uw) {
                             umwait_epoch(&epoch_, seen);

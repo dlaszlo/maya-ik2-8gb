@@ -9,6 +9,7 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <unistd.h>
 #include <string>
 
 namespace ik2::cpu {
@@ -314,7 +315,32 @@ IK2_AVX2 void rows_avx2(const uint8_t* W, int K, int r0, int r1, const float* co
 // four a pass over it - the decoding is shared by all the inputs.  The accumulators of every (row, input) wait in
 // acc between two column steps: the FMAs of an (input, row) are rows_core's, in its order.  w, acc and the
 // columns of a pass's four inputs stay in L1 (16 + 16 + 4 KB at 16 inputs).
-constexpr int kRun = 16, kCols = 256;   // (kCols: whole blocks of either format)
+constexpr int kRun = 16, kCols = 256;   // (kCols: whole blocks of either format; the most a step takes)
+// A step's columns for this CPU's L1D: w (kRun x cols), the four inputs' columns and acc (16 inputs) in three quarters
+// of it - 256 with 48 KB (the 36 KB above), 64 with 32 KB.  The FMAs of an (input, row) run in the same order whatever
+// the step, so the results do not change with it.  IK2_CPU_COLS=N (a multiple of 64, at most 256) sets it.
+int cols_for_l1() {
+    static const int kc = [] {
+        if (const char* e = getenv("IK2_CPU_COLS")) return std::clamp(atoi(e) / 64 * 64, 64, kCols);
+        long l1 = 0;
+#ifdef _SC_LEVEL1_DCACHE_SIZE
+        l1 = sysconf(_SC_LEVEL1_DCACHE_SIZE);
+#endif
+        if (l1 <= 0) {   // (sysfs: "48K")
+            FILE* f = std::fopen("/sys/devices/system/cpu/cpu0/cache/index0/size", "r");
+            if (f) {
+                char u = 0;
+                if (std::fscanf(f, "%ld%c", &l1, &u) >= 1 && (u == 'K' || u == 'k')) l1 *= 1024;
+                std::fclose(f);
+            }
+        }
+        if (l1 <= 0) return kCols;   // (not known: as tuned)
+        int c = kCols;
+        while (c > 64 && 4 * ((long) kRun * c + 4L * c) + 4L * kRun * ExpertJob::kMaxIn * 16 > l1 * 3 / 4) c -= 64;
+        return c;
+    }();
+    return kc;
+}
 
 // kn columns from k0 of R decoded rows (w0, ws values apart) against N inputs; the accumulators of row j and
 // input q at acc + j * as + q * 16 (lo, then hi)
@@ -369,6 +395,7 @@ IK2_AVX2 void rows_blocked_avx2(const uint8_t* W, int K, int r0, int r1, int n, 
     alignas(64) float w[kRun * kCols];
     alignas(64) float acc[kRun * ExpertJob::kMaxIn * 16];
     const size_t rb = (size_t) (K / Fmt::kBlock) * Fmt::kBytes, as = (size_t) n * 16;
+    const int kCols = cols_for_l1();   // (this CPU's step: see cols_for_l1)
     for (int ra = r0; ra < r1; ra += kRun) {
         const int nr = std::min(kRun, r1 - ra);
         std::memset(acc, 0, (size_t) nr * as * sizeof(float));

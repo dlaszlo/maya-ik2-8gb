@@ -40,6 +40,30 @@ public:
         for (int e = 0; e < experts_; ++e) probability_[start + e] *= 1.0f - alpha;
         for (int i = 0; i < count; ++i) probability_[start + picks[i]] += alpha;
     }
+    // a visit's picks of T tokens in a row ([T][count]) learnt in one go, as observe would one token at a time
+    void observe_run(int layer, const int* picks, int T, int count) {
+        const int start = layer * experts_;
+        float keep = 1.0f;
+        for (int t = 0; t < T; ++t) keep *= 1.0f - alpha;   // ((1 - alpha)^T: the visit's probabilities before them)
+        for (int e = 0; e < experts_; ++e) probability_[start + e] *= keep;
+        float w = alpha;   // (token t's pick: alpha (1 - alpha)^(T - 1 - t), the latest alpha)
+        for (int t = T - 1; t >= 0; --t, w *= 1.0f - alpha)
+            for (int i = 0; i < count; ++i) probability_[start + picks[(size_t) t * count + i]] += w;
+    }
+    // a looped layer's visits of one pass ([P] visits, each [T][count]) learnt as observe would see them token by token
+    // - token t's visit 0, 1, .., P - 1, then token t + 1's - not visit by visit (visit-major, observe_run P times,
+    // leaves the earlier visits' picks (1 - alpha)^T of their weight: the last visit ranks almost alone)
+    void observe_runs(int layer, const std::vector<const int*>& picks, int T, int count) {
+        const int start = layer * experts_, P = (int) picks.size();
+        float keep = 1.0f;
+        for (int i = 0; i < T * P; ++i) keep *= 1.0f - alpha;
+        for (int e = 0; e < experts_; ++e) probability_[start + e] *= keep;
+        float w = alpha;   // (observation t * P + v: alpha (1 - alpha)^(T P - 1 - (t P + v)))
+        for (int t = T - 1; t >= 0; --t)
+            for (int v = P - 1; v >= 0; --v, w *= 1.0f - alpha)
+                for (int i = 0; i < count; ++i) probability_[start + picks[v][(size_t) t * count + i]] += w;
+    }
+    float probability(int expert_index) const { return probability_[expert_index]; }
     float value(int expert_index) const {
         const int l = expert_index / experts_;
         const float p = probability_[expert_index];

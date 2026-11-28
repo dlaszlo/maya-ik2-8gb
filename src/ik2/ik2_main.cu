@@ -412,6 +412,21 @@ bool g_cpu_sum = true;
 constexpr int kTokSlots = 128;      // the token path's picks a call at most (a verify window: 16 tokens of 8 picks)
 bool g_cpu_group = true;            // IK2_CPU_GROUP=0: every (token, expert) pick of the CPU lane a job of its own
 bool g_win_observe = true;          // IK2_WIN_OBSERVE=0: the cache policy does not see a verify window's picks
+// IK2_REFILL: after a prompt read in layer-major passes the cache slots lent to its scratch come back filled, not
+// empty - 1: with the experts the prompt's last pass picked, ranked as the cache policy's rate learns picks (the
+// prompt's end weighs most), and the policy (IK2_CACHE_POLICY=schedule) learns that pass's picks too; 2: with the
+// experts those slots held before they were lent.  0: off (the slots come back empty, as before).
+int g_refill = 0;
+bool g_sup_last = false;                 // (the layer-major pass that ends the prompt: its picks are learnt)
+ik2::cache::Schedule g_refill_rank;      // (IK2_REFILL=1: the prompt's picks at the policy's rate, for the ranking)
+ik2::cache::Schedule g_refill_rank0;     // (... as it starts: each prompt's ranking its own)
+bool g_refill_carry = false;             // (IK2_REFILL_CARRY=1, a measurement: the last pass's only, on the earlier's)
+// (IK2_REFILL_ORDER=1: a looped layer's visits of a prompt pass learnt token-major - token t's every visit, then token
+//  t + 1's - as the decoded tokens show them, not visit after visit; their picks wait here until the layer's last visit)
+int g_refill_order = 0;
+std::vector<std::vector<std::vector<int>>> g_refill_pend;   // [layer][visit of the pass][T * K]
+std::vector<int> g_refill_nvis;                             // [layer]: its visits a token
+std::vector<int> g_lent_owners;          // (IK2_REFILL=2: the experts in the slots lend gave out)
 unsigned long long g_n_cpu_grouped = 0;   // picks that shared another pick's job
 // a verify window's forward calls on the cache path (g_rec, T > 1): where their time goes and what their picks were
 struct WinTl {
@@ -1685,8 +1700,10 @@ struct ExpertCache {
         Pool& P = pools[p];
         if (k <= 0 || k > P.n_active) return nullptr;
         const int s0 = P.n_active - k;
+        g_lent_owners.clear();
         for (int s = s0; s < P.n_active; ++s) {
             unlink(P, s);
+            if (P.owner[s] >= 0) g_lent_owners.push_back(P.owner[s]);
             if (P.owner[s] >= 0) loc[P.owner[s]] = -1, P.owner[s] = -1;
             P.used[s] = 0, P.sseq[s] = 0, P.freq[s] = 0;
         }
@@ -4886,6 +4903,9 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
 // Tokens a pass for a prompt of n new tokens: W.T_sup, or more with a lent scratch (then big_end gives it back).
 int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigScratch& bs) {
     bs.pool = -1;
+    g_lent_owners.clear();   // (IK2_REFILL=2: this prompt's lending only - a cancelled one's refill never ran)
+    if (g_refill == 1 && !g_refill_carry) g_refill_rank = g_refill_rank0;   // (IK2_REFILL=1: this prompt's ranking)
+    for (auto& pend : g_refill_pend) pend.clear();   // (IK2_REFILL_ORDER: a cancelled pass's visits are not this one's)
     if (W.T_sup <= 0 || dual() || (getenv("IK2_BORROW") && !std::atoi(getenv("IK2_BORROW")))) return W.T_sup;
     const Config& c = M.c;
     // the attention's scratch for 256 queries against the whole context: few, large GEMMs (the default ~400 MB left
@@ -4969,6 +4989,55 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
 }
 
 // Sweeps each layer once across up to W.T_sup tokens (sub-chunked attention for KV/attention scratch, then one combined MoE pass).
+// IK2_REFILL: the cache's free slots (the ones a prompt's scratch was lent, given back empty) filled in one go - with
+// the experts not in VRAM that the prompt's last pass picked most (1: the policy's rate ranks them, so the prompt's
+// end counts most; a looped layer's visits each count), or with the slots' experts from before the prompt (2); the
+// ones that rank lowest go in first, so the oldest the evictions take are those
+void refill(Model& M, ExpertCache& EC) {
+    if (!g_refill) return;
+    const Config& c = M.c;
+    const double t0 = now();
+    const uint64_t b0 = EC.bytes_up;
+    int n = 0;
+    for (size_t p = 0; p < EC.pools.size(); ++p) {
+        auto& P = EC.pools[p];
+        int n_free = 0;
+        for (int s = P.free_head; s >= 0; s = P.next[s]) ++n_free;
+        if (!n_free) continue;
+        std::vector<int> idx;
+        std::vector<float> score;
+        if (g_refill == 1) {
+            for (int l = 0; l < c.n_layer; ++l)
+                if (EC.layer_pool[l] == (int) p)
+                    for (int e = 0; e < c.E; ++e)
+                        if (!EC.has(l, e)) idx.push_back(l * c.E + e);
+            // (a pick's chance a visit times the layer's visits a token: a looped layer's expert serves each pass)
+            std::vector<int> n_vis(c.n_layer, 0);
+            for (const auto& v : M.V) ++n_vis[v.l];
+            score.resize((size_t) c.n_layer * c.E);
+            for (int i : idx) score[i] = g_refill_rank.probability(i) * n_vis[i / c.E];
+            std::stable_sort(idx.begin(), idx.end(), [&](int a, int b) { return score[a] > score[b]; });
+        } else {
+            for (int i : g_lent_owners)
+                if (EC.layer_pool[i / c.E] == (int) p && !EC.has(i / c.E, i % c.E)) idx.push_back(i);
+        }
+        const int k = std::min((int) idx.size(), n_free);
+        static FILE* rlog = getenv("IK2_REFILL_LOG") ? std::fopen(getenv("IK2_REFILL_LOG"), "a") : nullptr;
+        for (int i = k - 1; i >= 0; --i) {
+            const int l = idx[i] / c.E, e = idx[i] % c.E;
+            EC.get(M.L[l], l, e, EC.tick, g_cs, nullptr, true, true);
+            if (rlog) std::fprintf(rlog, "%d %d\n", l, e);   // (a measurement: the experts refilled, a line each)
+            ++n;
+        }
+        if (rlog) std::fprintf(rlog, "-\n"), std::fflush(rlog);
+    }
+    CU(cudaStreamSynchronize(g_cs));
+    ++EC.tick;
+    g_lent_owners.clear();
+    std::fprintf(stderr, "refill: %d experts (%.2f GiB) copied in %.3f s\n", n, (EC.bytes_up - b0) / 1073741824.0,
+                 now() - t0);
+}
+
 // A looped core (Inkling-2-Mini) as forward() runs it, its per-token steps sub_chunk rows at a time (their scratch -
 // W.lp_msg, lp_in, lp_g, xq - is the chunk's); the pass's own state (lp_pre, lp_bank) is the pass's rows.
 void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chunk, OutMode out_mode,
@@ -5096,6 +5165,22 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const int* top_h = W.route_h;
         const float* w_h = (const float*) (W.route_h + S);
         pop_count(l, top_h, S);
+        // (IK2_REFILL=1: the slots given back are filled by the prompt's picks, its end weighing most - every pass's,
+        //  so that a short last pass does not rank alone - and the policy learns the last pass's, see refill)
+        if (g_refill == 1 && g_refill_order && g_refill_nvis[l] > 1) {   // (IK2_REFILL_ORDER: the layer's visits together)
+            auto& pend = g_refill_pend[l];
+            pend.emplace_back(top_h, top_h + S);
+            if ((int) pend.size() == g_refill_nvis[l]) {
+                std::vector<const int*> pv;
+                for (const auto& v : pend) pv.push_back(v.data());
+                if (g_sup_last || !g_refill_carry) g_refill_rank.observe_runs(l, pv, T, c.K);
+                if (g_sup_last && EC.schedule.enabled) EC.schedule.observe_runs(l, pv, T, c.K);
+                pend.clear();
+            }
+        } else {
+            if (g_refill == 1 && (g_sup_last || !g_refill_carry)) g_refill_rank.observe_run(l, top_h, T, c.K);
+            if (g_refill == 1 && g_sup_last && EC.schedule.enabled) EC.schedule.observe_run(l, top_h, T, c.K);
+        }
         g_pf.lap(g_pf.route);
         if (g_trace) {
             const int hdr[3] = {l, T, c.K};
@@ -6554,6 +6639,23 @@ int main(int argc, char** argv) {
             std::printf("expert cache policy: schedule (past routing frequency / visits until next use)\n");
         } else if (std::strcmp(policy, "fifo") != 0) {
             die("IK2_CACHE_POLICY must be fifo or schedule");
+        }
+    }
+    if (d == 0) {   // (the slots a prompt's scratch was lent; IK2_REFILL=1 unless set, on the cache path)
+        const char* rf = getenv("IK2_REFILL");
+        g_refill = rf ? std::clamp(std::atoi(rf), 0, 2) : g_fast_want ? 0 : 1;
+        if (g_refill == 1) {
+            std::vector<int> visits;
+            for (const auto& v : M.V) visits.push_back(v.l);
+            g_refill_rank.init(visits, c.n_layer, c.E, c.K);
+            g_refill_rank.alpha = EC.schedule.alpha;
+            g_refill_rank.enabled = true;
+            g_refill_rank0 = g_refill_rank;
+            g_refill_carry = getenv("IK2_REFILL_CARRY") && std::atoi(getenv("IK2_REFILL_CARRY"));
+            g_refill_order = getenv("IK2_REFILL_ORDER") ? std::atoi(getenv("IK2_REFILL_ORDER")) : 0;
+            g_refill_nvis.assign(c.n_layer, 0);
+            for (int l : visits) ++g_refill_nvis[l];
+            g_refill_pend.assign(c.n_layer, {});
         }
     }
     std::printf("expert cache, GPU %d: %d slots across %zu pools (%.1f GiB); load %.1f s in all\n", d, EC.total_slots(),
@@ -8023,8 +8125,10 @@ int main(int argc, char** argv) {
                         const int n = (int) std::min<size_t>(T_pass, ids.size() - p0);
                         const bool last_c = p0 + n == ids.size();
                         std::vector<float> lo;
+                        g_sup_last = last_c;
                         forward_prefill_sup(M, ids.data() + p0, n, (int) p0, sub_chunk,
                                             last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp);
+                        g_sup_last = false;
                         if (last_c) last = std::move(lo);
                         if (drafter) {   // (the drafter's context for these positions, from their taps)
                             ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
@@ -8038,6 +8142,8 @@ int main(int argc, char** argv) {
                         }
                     }
                     big_end(g_dev[0].W, dev_cache(0), bs);
+                    if (!cancelled) refill(M, dev_cache(0));
+                    else g_lent_owners.clear();
                 } else {
                     for (size_t p0 = L; p0 < ids.size(); p0 += chunk) {
                         if (g_cancel) {   // (a prompt half run: nothing of it is kept)
@@ -8334,7 +8440,9 @@ int main(int argc, char** argv) {
             const OutMode om = (last && (gen > 0 || drafter)) ? OutMode::kArgmax : OutMode::kNone;
             std::vector<float> lo;
             std::vector<int> ag;
+            g_sup_last = last;
             forward_prefill_sup(M, prompt.data() + p0, n, p0, sub_chunk, om, lo, &ag, t_exp);
+            g_sup_last = false;
             if (last && !ag.empty()) first_best = ag[0];
             if (drafter) {
                 ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0);
@@ -8342,6 +8450,7 @@ int main(int argc, char** argv) {
             }
         }
         big_end(g_dev[0].W, dev_cache(0), bs);
+        refill(M, dev_cache(0));
     } else {
         for (int p0 = 0; p0 < (int) prompt.size(); p0 += chunk) {
             const int n = std::min(chunk, (int) prompt.size() - p0);

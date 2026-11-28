@@ -4583,6 +4583,15 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
              std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, int slot = 0);
 void rollback(Model& M, int n, int slot = 0);
 void win_learn(int n);
+// IK2_SCHED_OUT=FILE / IK2_SCHED_IN=FILE (a measurement; the server's forced requests - IK2_FORCE_Q - on the cache
+// path): the drafting steps of a run recorded - a line a request, a step a word: 1 a plain token, B:d1,...,dB-1 a
+// window and the drafter's proposals - and replayed: the controller's width and the drafter's proposals (it still runs,
+// for its time) come from the record, so every run does the same forwards on the same tokens, whatever its timing.
+struct SchedReplay {
+    bool on = false;           // (this step's drafts are the record's)
+    std::vector<int> drafts;   // (the record's drafts for this step)
+    std::vector<int> got;      // (the step's drafts as used: what IK2_SCHED_OUT writes)
+} g_sched;
 // (the cache path - not every expert resident: the window through forward() as a verify window (g_rec), the
 //  rejected positions taken back by rollback(), each row's logits from the host copy)
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
@@ -4593,6 +4602,9 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
     embed_row(M, anchor, raw, anchor_h);
     int dr[kBlockMax];
     ik2::draft::propose(drafter, anchor, anchor_h, P, nullptr, c.n_rows, c.n_vocab, dr, B - 1);
+    if (g_sched.on)   // (IK2_SCHED_IN: the recorded proposals in place of the drafter's)
+        for (int j = 0; j < B - 1 && j < (int) g_sched.drafts.size(); ++j) dr[j] = g_sched.drafts[j];
+    g_sched.got.assign(dr, dr + std::max(0, B - 1));
     int tk[kBlockMax];
     tk[0] = anchor;
     for (int j = 1; j < B; ++j) tk[j] = dr[j - 1];
@@ -9169,6 +9181,25 @@ int main(int argc, char** argv) {
                 if (fq_open && std::getline(fq, fl)) forced = parse_ints(fl);
                 if (!forced.empty()) max_new = (int) forced.size();
             }
+            // (IK2_SCHED_IN / IK2_SCHED_OUT: a forced request's drafting steps replayed / recorded, a line a request)
+            std::vector<std::vector<int>> sched;   // (a step: its width, then its drafts)
+            size_t sched_at = 0, sched_past = 0;
+            std::string sched_rec;
+            const bool sched_in = getenv("IK2_SCHED_IN") && !forced.empty() && !g_fast;
+            const bool sched_out = getenv("IK2_SCHED_OUT") && !forced.empty() && !g_fast;
+            if (sched_in) {
+                static std::ifstream sf(getenv("IK2_SCHED_IN"));
+                std::string sl;
+                if (!std::getline(sf, sl)) die("IK2_SCHED_IN: no line for this request");
+                std::istringstream ss(sl);
+                for (std::string w; ss >> w;) {
+                    const size_t colon = w.find(':');
+                    std::vector<int> st{std::atoi(w.c_str())};
+                    if (colon != std::string::npos)
+                        for (int d : parse_ints(w.substr(colon + 1))) st.push_back(d);
+                    sched.push_back(std::move(st));
+                }
+            }
             if (ids.empty() || (int) ids.size() + max_new > ctx) {
                 if (serve_maya)
                     std::printf("ERR %s\nDONE 0 %zu 0 0 cancel 0 0 0\n",
@@ -9502,7 +9533,18 @@ int main(int argc, char** argv) {
                     }
                 }
                 if (spec_on) sctl.mode = mtrack.mode(), sctl.allow = mtrack.drafts(), sctl.eager = mtrack.fixed();
-                const int B = spec_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
+                int B = spec_on ? sctl.choose(std::min(max_new - i - 1, ctx - (int) hist.size())) : 1;
+                if (spec_on && sched_in) {   // (IK2_SCHED_IN: the record's width and drafts)
+                    if (sched_at < sched.size()) {
+                        const std::vector<int>& st = sched[sched_at];
+                        B = std::clamp(st[0], 1, std::min(max_new - i - 1, ctx - (int) hist.size()));
+                        g_sched.drafts.assign(st.begin() + 1, st.end());
+                        g_sched.on = B >= 2;
+                        if (B < 2) sctl.look = false;
+                    } else
+                        ++sched_past;
+                    ++sched_at;
+                }
                 if (B >= 2) {
                     SampleCfg sc;
                     sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
@@ -9513,6 +9555,12 @@ int main(int argc, char** argv) {
                     spec_step(M, drafter, tok, (int) hist.size(), B, sc, stops, next);
                     CU(cudaStreamSynchronize(g_s));
                     sctl.took_spec(B, (int) next.size() - 1, now() - ts);
+                    g_sched.on = false;
+                    if (sched_out) {
+                        sched_rec += (sched_rec.empty() ? "" : " ") + std::to_string(B) + ":";
+                        for (size_t j = 0; j < g_sched.got.size(); ++j)
+                            sched_rec += (j ? "," : "") + std::to_string(g_sched.got[j]);
+                    }
                     hist.push_back(tok);
                     for (size_t j = 0; j + 1 < next.size(); ++j) {
                         std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
@@ -9533,6 +9581,7 @@ int main(int argc, char** argv) {
                     continue;
                 }
                 const double tp0 = now();
+                if (sched_out && spec_on) sched_rec += sched_rec.empty() ? "1" : " 1";
                 if (temp <= 0) {
                     std::vector<float> lo;
                     std::vector<int> ag;
@@ -9579,6 +9628,13 @@ int main(int argc, char** argv) {
                                  (unsigned long long) md.looks, md.probe_iv);
                 }
             }
+            if (sched_out) {
+                static std::ofstream so(getenv("IK2_SCHED_OUT"));
+                so << sched_rec << '\n' << std::flush;
+            }
+            if (sched_in)
+                std::fprintf(stderr, "schedule: %zu of the record's %zu steps replayed, %zu steps past its end\n",
+                             std::min(sched_at, sched.size()), sched.size(), sched_past);
             if (meas_on) {
                 CU(cudaStreamSynchronize(g_s));
                 meas_print("STAT", meas0, meas_take(), meas_fw, (int) hist.size());

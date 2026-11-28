@@ -69,6 +69,10 @@ public:
                 for (int i = 0; i < count; ++i) probability_[start + picks[v][(size_t) t * count + i]] += w;
     }
     float probability(int expert_index) const { return probability_[expert_index]; }
+    // (0 when the table was never set up - the policy not in use - or the index is past it)
+    float probability_or_0(int expert_index) const {
+        return expert_index >= 0 && (size_t) expert_index < probability_.size() ? probability_[expert_index] : 0.0f;
+    }
     float value(int expert_index) const {
         const int l = expert_index / experts_;
         const float p = probability_[expert_index];

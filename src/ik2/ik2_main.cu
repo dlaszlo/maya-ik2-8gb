@@ -405,6 +405,9 @@ int g_lazy_max = 0, g_lazy_per = 0;   // IK2_LAZY_MAX, IK2_LAZY_PER: lazy batche
 // as many copies as the visit's CPU experts' time holds at T ms a copy.  A copy in flight holds up the compute
 // stream (an RTX 4060: 0.3 ms of the next visit's attention for each copy not hidden under a wait for the CPU).
 double g_lazy_fit = 0;
+// IK2_LAZY_PICK=1 (K6): which of a call's missing experts gets its lazy copies - the one the most of the call's tokens
+// picked, then the one the cache policy rates likeliest to be picked again - instead of the first in pick order
+bool g_lazy_pick = false;
 // IK2_CPU_SUM=0: off.  One token's CPU-lane rows are summed with their weights on the host and go up as one row
 // (9 KB).  A host-to-device copy of 28 KB and more - three experts' rows - is the copy engine's, where it queues
 // behind a lazy copy in flight (4.5 MB: 375 us); up to 24 KB a copy travels with the commands and does not wait.
@@ -5129,10 +5132,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                     //  a narrow link is not queued up with them; past either the expert is only computed)
                     const bool admission_ok = EC.worth_admitting(l, e, tick);
                     if (!admission_ok) ++EC.admission_skips;
-                    const bool lazy_ok = admission_ok && g_lazy_fit <= 0 && g_cpu_lazy &&
+                    const bool lazy_ok = admission_ok && g_lazy_fit <= 0 && !g_lazy_pick && g_cpu_lazy &&
                                          (g_lazy_max <= 0 || (int) (g_seq_next - 1 - g_seq_done) < g_lazy_max) &&
                                          (g_lazy_per <= 0 || n_lazy < g_lazy_per);
-                    if (admission_ok && g_lazy_fit > 0) {   // (decided below, once the visit's CPU experts are counted)
+                    if (admission_ok && (g_lazy_fit > 0 || g_lazy_pick)) {   // (decided below, once the visit's CPU experts are counted)
                         where[i] = nullptr, slot_of[i] = -1;
                         fit_cand[n_fit_cand++] = i;
                     } else if (lazy_ok) {   // a slot for its blocks, copied in afterwards
@@ -5154,8 +5157,21 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             }
             int nh = 0, nw = 0;
             for (int i = 0; i < S; ++i) nh += late[i] == 0, nw += late[i] == 1;
+            if (n_fit_cand > 0 && g_lazy_pick && g_lazy_fit <= 0) {   // (IK2_LAZY_PICK: the most wanted first)
+                std::vector<std::pair<double, int>> sc;
+                for (int j = 0; j < n_fit_cand; ++j) {
+                    const int e = top[fit_cand[j]];
+                    int n_tok = 0;
+                    for (int i = 0; i < S; ++i) n_tok += top[i] == e;
+                    // (the schedule's pick probability only breaks ties among equal counts; without IK2_CACHE_POLICY=schedule its
+                    //  table is empty: 0, the counts and the pick order alone)
+                    sc.push_back({n_tok + std::min(0.999, (double) EC.schedule.probability_or_0(l * c.E + e)), fit_cand[j]});
+                }
+                std::stable_sort(sc.begin(), sc.end(), [](const auto& a, const auto& b) { return a.first > b.first; });
+                for (int j = 0; j < n_fit_cand; ++j) fit_cand[j] = sc[j].second;
+            }
             if (n_fit_cand > 0) {
-                int budget = g_cpu_lazy ? (int) ((S - nh - nw) * t_cpu / g_lazy_fit) : 0;
+                int budget = !g_cpu_lazy ? 0 : g_lazy_fit > 0 ? (int) ((S - nh - nw) * t_cpu / g_lazy_fit) : n_fit_cand;
                 if (g_lazy_per > 0) budget = std::min(budget, g_lazy_per);
                 if (g_lazy_max > 0) budget = std::min(budget, g_lazy_max - (int) (g_seq_next - 1 - g_seq_done));
                 for (int j = 0; j < n_fit_cand; ++j) {
@@ -6548,6 +6564,8 @@ int main(int argc, char** argv) {
     g_lazy_max = getenv("IK2_LAZY_MAX") ? std::atoi(getenv("IK2_LAZY_MAX")) : 0;
     g_lazy_per = getenv("IK2_LAZY_PER") ? std::atoi(getenv("IK2_LAZY_PER")) : 0;
     g_lazy_fit = getenv("IK2_LAZY_FIT_MS") ? std::atof(getenv("IK2_LAZY_FIT_MS")) * 1e-3 : 0;
+    // (IK2_LAZY_PICK: on unless set - round 3: faster on every task 1 workload, the deviation on code at the run-to-run level)
+    g_lazy_pick = getenv("IK2_LAZY_PICK") ? std::atoi(getenv("IK2_LAZY_PICK")) != 0 : true;
     g_cpu_sum = getenv("IK2_CPU_SUM") ? std::clamp(std::atoi(getenv("IK2_CPU_SUM")), 0, 2) : 1;
     g_cpu_group = !getenv("IK2_CPU_GROUP") || std::atoi(getenv("IK2_CPU_GROUP"));
     g_win_observe = !getenv("IK2_WIN_OBSERVE") || std::atoi(getenv("IK2_WIN_OBSERVE"));

@@ -398,6 +398,7 @@ double& g_t_cpu = g_t_cpu_f[0];
 bool g_cpu_q8 = false;                     // IK2_CPU_Q8=1: Q8_0 experts on the CPU lane too
 double g_t_up = 0.36e-3;   // seconds an expert: the link's (an RTX 4060's PCIe 4.0 x8; IK2_UP_MS=auto: timed at load)
 bool g_up_auto = false;
+bool g_x_skip_l0 = false;   // (IK2_X_SKIP_L0: a measurement - layer 0's q / k / v products left out, results meaningless)
 bool g_x_cpu_take = false;
 unsigned long long g_x_taken = 0;   // (IK2_X_CPU_TAKE, P5: a plain token's visit without CPU work gives the CPU one expert)
 uint64_t g_n_cpu = 0, g_n_wait = 0;
@@ -2714,6 +2715,8 @@ void run_token_attn(const Model& M, Layer& Ly, int l, int pos0, const float* h_i
     const int C = c.C, HD = c.H * c.D, KD = c.KV * c.D, HR = c.H * c.d_rel;
     const bool conv = g_tok_merge & 8, f32 = g_tok_f32 >= 1;
     const bool mma = g_tok_mma_ok && (g_tok_mma == 1 || (g_tok_mma == 2 && !Ly.sliding));
+    const bool skip_p = g_x_skip_l0 && l == 0;   // (IK2_X_SKIP_L0, a measurement)
+    if (skip_p && !Ly.sliding) die("IK2_X_SKIP_L0: layer 0 is a full one (only a sliding layer's products are left out)");
     auto blk = [&](int i) { return W.blocks + ((size_t) i * W.blk_ld) * C; };
     if (qkv_floats(c) * 4 > W.gu32_cap) die("a layer's projections overrun gu32 (W.qkv)");
     ++g_tok_n.attn;
@@ -2781,7 +2784,9 @@ void run_token_attn(const Model& M, Layer& Ly, int l, int pos0, const float* h_i
         k_p = q_p + HD, v_p = k_p + KD, r_p = v_p + KD, gate_p = r_p + HR;
         const k::MvConv ck{HD, KD, Ly.h_k, Ly.sc_k, nullptr, 0, nullptr, W.kconv};
         const k::MvConv cv{HD + KD, KD, Ly.h_v, Ly.sc_v, nullptr, 0, nullptr, W.vconv};
-        if (conv) {
+        if (skip_p) {
+            g_ttl.mark(TokTl::kProj);
+        } else if (conv) {
             if (msg)   // (q, k and v each with its input: k's and v's rows take theirs, one launch)
                 k::mv_q8p_conv(m.q8, m.q8d, m.N, m.K, W.xq, W.qkv, ck, cv, g_s, k::MvAlt{W.xk, HD, KD},
                                k::MvAlt{W.xv, HD + KD, KD});
@@ -4716,6 +4721,14 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
             break;
         }
     const int m = (int) next.size();   // (the anchor and next[0 .. m - 2] are kept: m positions)
+    if (getenv("IK2_DRAFT_CONF") && !g_fast) {   // (a measurement: the step's width, the drafts kept, their confidences)
+        static FILE* cf = std::fopen(getenv("IK2_DRAFT_CONF"), "a");
+        if (cf) {
+            std::fprintf(cf, "%d %d", B, m - 1);
+            for (float pc : ik2::draft::confidences(drafter)) std::fprintf(cf, " %.4f", pc);
+            std::fprintf(cf, "\n");
+        }
+    }
     if (!g_fast) win_learn(m);
     if (m < B) {
         if (g_fast) block_rollback(m, slot);
@@ -6850,6 +6863,7 @@ int main(int argc, char** argv) {
         g_pool = new ik2::cpu::Pool(threads - 1);
     if (getenv("IK2_CPU_Q8")) g_cpu_q8 = std::atoi(getenv("IK2_CPU_Q8")) != 0;
     g_x_cpu_take = getenv("IK2_X_CPU_TAKE") && std::atoi(getenv("IK2_X_CPU_TAKE"));
+    g_x_skip_l0 = getenv("IK2_X_SKIP_L0") && std::atoi(getenv("IK2_X_SKIP_L0"));
     if (getenv("IK2_UP_MS")) {
         g_up_auto = std::string(getenv("IK2_UP_MS")) == "auto";
         if (!g_up_auto) g_t_up = std::atof(getenv("IK2_UP_MS")) * 1e-3;

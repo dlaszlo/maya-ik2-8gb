@@ -62,4 +62,6 @@ size_t context_bytes(const Drafter* d, int P);
 void save_context(Drafter* d, int P, uint8_t* out);
 void load_context(Drafter* d, int P, const uint8_t* in);
 
+/// IK2_DRAFT_CONF (a measurement): the last propose()'s proposals' probabilities under the drafter (empty without it).
+const std::vector<float>& confidences(const Drafter* d);
 }  // namespace ik2::draft

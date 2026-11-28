@@ -169,6 +169,10 @@ struct Drafter {
     float head_nv_scale = 1.0f;
     int* shortlist = nullptr;
     float* shortlist_scores = nullptr;
+    // (IK2_DRAFT_CONF, a measurement: every proposal's probability under the drafter - its row's scores, all of them)
+    int* conf_ids = nullptr;
+    float* conf_scores = nullptr;
+    std::vector<float> conf, conf_h;
     cublasHandle_t blas;
     cudaStream_t s;
     size_t vram = 0;
@@ -436,6 +440,12 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
 void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
     const int C = d->C, R = d->R;
     d->n_rows = n_rows;
+    if (getenv("IK2_DRAFT_CONF")) {   // (a measurement: the scores of every token, through shortlist_gemv's kernel)
+        d->conf_ids = dalloc<int>(n_rows);
+        iota_kernel<<<(n_rows + 255) / 256, 256, 0, d->s>>>(d->conf_ids, 0, n_rows);
+        d->conf_scores = dalloc<float>(n_rows);
+        d->conf_h.resize(n_rows);
+    }
     if (getenv("IK2_DRAFT_SHORTLIST") && atoi(getenv("IK2_DRAFT_SHORTLIST"))) {
         const int stride = (n_rows + 31) / 32;
         d->shortlist = dalloc<int>((kBlock - 1) * stride);
@@ -588,6 +598,19 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
             k::argmax_gemv_f16(d->fold_w, n_rows, d->latent, d->base + (size_t) t * n_rows, d->fold_b, d->R, n_vocab,
                            d->toks + t + 1, d->s);
         }
+        if (d->conf_ids) {   // (IK2_DRAFT_CONF: this proposal's row - softmax at temperature 1 - its largest probability)
+            shortlist_gemv<<<(n_vocab + 3) / 4, 128, 0, d->s>>>(d->conf_ids, n_vocab, d->fold_w, d->latent,
+                                                               d->base + (size_t) t * n_rows, d->fold_b, d->R,
+                                                               d->conf_scores);
+            cu(cudaMemcpyAsync(d->conf_h.data(), d->conf_scores, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost, d->s), "conf");
+            cu(cudaStreamSynchronize(d->s), "conf");
+            float mx = -INFINITY;
+            for (int v = 0; v < n_vocab; ++v) mx = std::max(mx, d->conf_h[v]);
+            double z = 0;
+            for (int v = 0; v < n_vocab; ++v) z += std::exp((double) d->conf_h[v] - mx);
+            if (t == 0) d->conf.clear();
+            d->conf.push_back((float) (1.0 / z));
+        }
     }
     cu(cudaMemcpyAsync(d->h_out, d->toks + 1, proposals * 4, cudaMemcpyDeviceToHost, d->s), "tokens");
     cu(cudaStreamSynchronize(d->s), "propose");
@@ -595,6 +618,7 @@ void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_
 }
 
 size_t bytes(const Drafter* d) { return d->vram; }
+const std::vector<float>& confidences(const Drafter* d) { return d->conf; }
 
 bool kv_arrays(const Drafter* d, uint8_t** k, uint8_t** v, size_t* rows, size_t* row_bytes) {
     for (const auto& l : d->L)

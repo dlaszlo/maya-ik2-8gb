@@ -2029,6 +2029,52 @@ int* g_rcand_h = nullptr;
 int g_rcand_rows = 0;
 const float* g_rcand_logits = nullptr;   // (the device rows, n_rows apart)
 int g_rcand_ld = 0;
+// IK2_HEAD_EXACT=N: a row's N largest logits computed again on the CPU from the file's 8-bit head (output.weight's
+// Q8_0 rows, in host memory) before sampling sees them - the head on the GPU an approximation of it (IK2_DENSE4=head)
+// for every other token only.  The candidates (kCand) and the logits a row gives (kLogits) both; argmax rows not.
+int g_head_exact = 0;
+const uint8_t* g_head_q8 = nullptr;   // [n_rows][C / 32] Q8_0 blocks (2 bytes of FP16 scale, 32 int8)
+float* g_head_x = nullptr;            // pinned [16][C]: the rows' normed final streams
+float f16_to_f32_host(uint16_t h) {
+    const uint32_t sg = (uint32_t) (h >> 15) << 31, e = (h >> 10) & 31, m = h & 1023;
+    if (e == 0) {   // (zero, or subnormal: m 2^-24)
+        const float v = std::ldexp((float) m, -24);
+        return sg ? -v : v;
+    }
+    const uint32_t f = sg | (e == 31 ? 0x7f800000u | (m << 13) : ((e + 112) << 23) | (m << 13));
+    float r;
+    std::memcpy(&r, &f, 4);
+    return r;
+}
+// the softcapped logit of token v for the normed stream x: the Q8_0 row's dot product, in FP32
+float head_exact(int v, const float* x, int C, float cap) {
+    const uint8_t* row = g_head_q8 + (size_t) v * (C / 32) * 34;
+    float acc = 0;
+    for (int b = 0; b < C / 32; ++b) {
+        const uint8_t* blk = row + (size_t) b * 34;
+        const float d = f16_to_f32_host((uint16_t) (blk[0] | (blk[1] << 8)));
+        const int8_t* q = (const int8_t*) (blk + 2);
+        const float* xb = x + (size_t) b * 32;
+        float s = 0;
+        for (int i = 0; i < 32; ++i) s += (float) q[i] * xb[i];
+        acc += d * s;
+    }
+    return cap * std::tanh(acc / cap);
+}
+// the N largest of n (value, token) pairs (val[i], idx[i]) given their exact logits, in place
+void head_exact_top(float* val, const int* idx, int n, const float* x, int C, float cap) {
+    const int N = std::min(g_head_exact, n);
+    if (N <= 0) return;
+    std::vector<int> ord(n);
+    for (int i = 0; i < n; ++i) ord[i] = i;
+    std::nth_element(ord.begin(), ord.begin() + (N - 1), ord.end(), [&](int a, int b) {
+        return val[a] > val[b] || (val[a] == val[b] && (idx ? idx[a] < idx[b] : a < b));
+    });
+    for (int j = 0; j < N; ++j) val[ord[j]] = head_exact(idx ? idx[ord[j]] : ord[j], x, C, cap);
+}
+
+int g_rcand_C = 0;     // (the last kCand forward's width and softcap, for IK2_HEAD_EXACT)
+float g_rcand_cap = 0;
 // row t's candidates (logit, token) of the last cache-path kCand forward
 void rcand(int t, int n_vocab, std::vector<std::pair<float, int>>& cd) {
     const int* r = g_rcand_h + (size_t) t * (2 + 2 * kCandCap);
@@ -2037,10 +2083,19 @@ void rcand(int t, int n_vocab, std::vector<std::pair<float, int>>& cd) {
         const float* val = (const float*) (r + 2 + kCandCap);
         cd.resize(r[0]);
         for (int i = 0; i < r[0]; ++i) cd[i] = {val[i], idx[i]};
+        if (g_head_exact && g_rcand_rows > 1) {   // (a window's row: its largest candidates exact; one row already is)
+            std::vector<float> v(r[0]);
+            for (int i = 0; i < r[0]; ++i) v[i] = val[i];
+            head_exact_top(v.data(), idx, r[0], g_head_x + (size_t) t * g_rcand_C, g_rcand_C, g_rcand_cap);
+            for (int i = 0; i < r[0]; ++i) cd[i].first = v[i];
+        }
         return;
     }
     std::vector<float> row((size_t) n_vocab);
     CU(cudaMemcpy(row.data(), g_rcand_logits + (size_t) t * g_rcand_ld, (size_t) n_vocab * 4, cudaMemcpyDeviceToHost));
+    // (IK2_HEAD_EXACT: an overflowed row's largest logits exact too - the device's rows are the 4-bit head's)
+    if (g_head_exact)
+        head_exact_top(row.data(), nullptr, n_vocab, g_head_x + (size_t) t * g_rcand_C, g_rcand_C, g_rcand_cap);
     cd.resize(n_vocab);
     for (int v = 0; v < n_vocab; ++v) cd[v] = {row[v], v};
 }
@@ -3231,12 +3286,21 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
                     CU(cudaStreamSynchronize(g_s));
                     tl->lap(tl->head_mm);
                 }
+                // (IK2_HEAD_EXACT=N: N more - the N largest rescored may fall below the next kCandK, which must be
+                //  there then, as in the whole row: the candidate path and the logits' path sample the same)
                 for (int t = 0; t < nt; ++t)
-                    k::cand_topk(W.logits + (size_t) t * c.n_rows, c.n_vocab, -c.logit_cap, c.logit_cap, kCandK, kCandCap,
-                                 W.cand_part, g_rcand_d + t * cs, g_s);
+                    k::cand_topk(W.logits + (size_t) t * c.n_rows, c.n_vocab, -c.logit_cap, c.logit_cap,
+                                 kCandK + g_head_exact, kCandCap, W.cand_part, g_rcand_d + t * cs, g_s);
                 CU(cudaMemcpyAsync(g_rcand_h, g_rcand_d, (size_t) nt * cs * 4, cudaMemcpyDeviceToHost, g_s));
+                if (g_head_exact)
+                    CU(cudaMemcpyAsync(g_head_x, W.xq + (size_t) t0 * C, (size_t) nt * C * 4, cudaMemcpyDeviceToHost, g_s));
                 CU(cudaStreamSynchronize(g_s));
                 if (tl) tl->lap(tl->head_copy);
+                // (IK2_HEAD_EXACT: a token's row here; a window's rows in rcand, only the ones sampled)
+                g_rcand_C = C, g_rcand_cap = c.logit_cap;
+                if (g_head_exact && nt == 1 && g_rcand_h[0] <= kCandCap)
+                    head_exact_top((float*) (g_rcand_h + 2 + kCandCap), g_rcand_h + 2, g_rcand_h[0], g_head_x, C,
+                                   c.logit_cap);
                 g_rcand_rows = nt, g_rcand_logits = W.logits, g_rcand_ld = c.n_rows;
                 g_cand.n = -1;
                 if (nt == 1) {   // (one token: as the resident path's g_cand; overflowed - its logits, this once)
@@ -3247,6 +3311,8 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
                         const size_t at = logits_out.size();
                         logits_out.resize(at + (size_t) c.n_vocab);
                         CU(cudaMemcpy(logits_out.data() + at, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost));
+                        if (g_head_exact)   // (as the candidates would have been)
+                            head_exact_top(logits_out.data() + at, nullptr, c.n_vocab, g_head_x, C, c.logit_cap);
                     }
                 }
             } else {
@@ -3263,6 +3329,14 @@ void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, 
                     CU(cudaMemcpy2DAsync(logits_out.data() + at, (size_t) c.n_vocab * 4, W.logits,
                                          (size_t) c.n_rows * 4, (size_t) c.n_vocab * 4, n, cudaMemcpyDeviceToHost,
                                          g_s));
+                    if (g_head_exact) {
+                        CU(cudaMemcpyAsync(g_head_x, W.xq + (size_t) (t0 + i) * C, (size_t) n * C * 4,
+                                           cudaMemcpyDeviceToHost, g_s));
+                        CU(cudaStreamSynchronize(g_s));
+                        for (int t = 0; t < n; ++t)
+                            head_exact_top(logits_out.data() + at + (size_t) t * c.n_vocab, nullptr, c.n_vocab,
+                                           g_head_x + (size_t) t * C, C, c.logit_cap);
+                    }
                 }
                 CU(cudaStreamSynchronize(g_s));
                 if (tl) tl->lap(tl->head_copy);
@@ -5918,7 +5992,10 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
             const size_t at = logits_out.size();
             logits_out.resize(at + (size_t) c.n_vocab);
             CU(cudaMemcpyAsync(logits_out.data() + at, W.logits, (size_t) c.n_vocab * 4, cudaMemcpyDeviceToHost, g_s));
+            if (g_head_exact) CU(cudaMemcpyAsync(g_head_x, W.xq, (size_t) C * 4, cudaMemcpyDeviceToHost, g_s));
             CU(cudaStreamSynchronize(g_s));
+            // (IK2_HEAD_EXACT: the prompt's last row - the first token's - as run_head's rows)
+            if (g_head_exact) head_exact_top(logits_out.data() + at, nullptr, c.n_vocab, g_head_x, C, c.logit_cap);
         }
         g_pf.lap(g_pf.rest);
     } else {
@@ -6931,6 +7008,22 @@ int main(int argc, char** argv) {
     }
     c.n_rows = (int) (S.info("output.weight")->elements() / C);
     M.out_w = load_mat(S, "output.weight", c.n_rows, (int) C, g_dense4 & 1);
+    if (getenv("IK2_HEAD_EXACT") && std::atoi(getenv("IK2_HEAD_EXACT")) > 0) {
+        const auto* t = S.info("output.weight");
+        if (!t || t->type != 8 || C % 32) die("IK2_HEAD_EXACT: the head is not Q8_0 in the file");
+        if (!g_dense_q8) die("IK2_HEAD_EXACT needs IK2_DENSE=q8 (the head's FP32 input rows)");
+        // (the candidates are its N largest and the kCandK after them: at most kCandCap in all, with room for the
+        //  bins' overshoot - past it a row comes as its logits)
+        g_head_exact = std::atoi(getenv("IK2_HEAD_EXACT"));
+        if (g_head_exact > kCandCap - 2 * kCandK) {
+            note("IK2_HEAD_EXACT=" + std::to_string(g_head_exact) + " is more than the candidates hold: " +
+                 std::to_string(kCandCap - 2 * kCandK));
+            g_head_exact = kCandCap - 2 * kCandK;
+        }
+        g_head_q8 = S.data("output.weight");
+        CU(cudaHostAlloc(&g_head_x, (size_t) 16 * C * 4, cudaHostAllocPortable));
+        std::printf("IK2_HEAD_EXACT: a row's %d largest logits from the file's Q8_0 head on the CPU\n", g_head_exact);
+    }
     if (!g_dense4_note.empty()) std::printf("%s\n", g_dense4_note.c_str());
     if (g_dense_q8) {   // (a layer's largest; the head's logits go a token at a time over its blocks)
         g_w16_n = (2 * HD + 2 * KD + (size_t) c.H * c.d_rel) * C;

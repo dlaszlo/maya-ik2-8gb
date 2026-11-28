@@ -9,14 +9,21 @@
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
+#include <string>
 
 namespace ik2::cpu {
 
 namespace {
 bool avx512_ok() {
 #if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+    // (the AVX2 kernels are the measured and tuned ones - several rows a pass, a job's inputs sharing one decode -
+    //  so they run wherever AVX2 is there; IK2_CPU_ISA=avx512 takes the AVX-512 ones, a row a pass and a decode an
+    //  input, where AVX2 is not there or to compare the two)
+    static const bool asked = getenv("IK2_CPU_ISA") && std::string(getenv("IK2_CPU_ISA")) == "avx512";
     static const bool ok = __builtin_cpu_supports("avx512f") && __builtin_cpu_supports("avx512bw") &&
-                           __builtin_cpu_supports("avx512vl");
+                           __builtin_cpu_supports("avx512vl") &&
+                           (asked || !(__builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma") &&
+                                       __builtin_cpu_supports("f16c")));
     return ok;
 #else
     return false;

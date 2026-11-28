@@ -4354,6 +4354,11 @@ struct SampleCfg {   // temp <= 0: greedy
     double temp = 0, top_p = 1;
     int top_k = 0;
     std::mt19937_64* rng = nullptr;
+    // (IK2_RNG_POS: the random number of a row the one of its position - row j of a window at pos0 picks
+    //  pos0 + 1 + j - from the request's seed, not the next of rng)
+    bool pos_rng = false;
+    uint64_t seed = 0;
+    int pos0 = 0;
     // (a forced request - IK2_FORCE_Q, a measurement: row j "picks" (*forced)[forced_at + j], the cache path's
     //  spec_step only)
     const std::vector<int>* forced = nullptr;
@@ -4384,6 +4389,29 @@ std::vector<std::pair<int, double>> sample_dist(std::vector<std::pair<float, int
     std::vector<std::pair<int, double>> out(keep);
     for (int j = 0; j < keep; ++j) out[j] = {cd[j].second, pr[j] / zk};
     return out;
+}
+// IK2_RNG_POS=1 (A2): a sampled token's random number comes from the request's seed and the token's position, so
+// that the text does not depend on how many numbers a window used, or whether there was one: a row picks the token
+// its position's number gives under the model's distribution, and a proposal is kept when it is that token (the
+// same distribution as before; a seed's text is another than without it).  [0, 1): splitmix64's 53 high bits.
+bool g_rng_pos = false;
+double pos_u(uint64_t seed, long long pos) {
+    uint64_t z = seed + 0x9E3779B97F4A7C15ull * (uint64_t) (pos + 1);
+    z = (z ^ (z >> 30)) * 0xBF58476D1CE4E5B9ull;
+    z = (z ^ (z >> 27)) * 0x94D049BB133111EBull;
+    z ^= z >> 31;
+    return (double) (z >> 11) * 0x1.0p-53;
+}
+// the token of distribution d (in its order) at u in [0, 1): as sample_from with that number
+int sample_at(const std::vector<std::pair<int, double>>& d, double u01) {
+    double z = 0;
+    for (const auto& e : d) z += e.second;
+    double u = u01 * z;
+    for (const auto& e : d) {
+        u -= e.second;
+        if (u <= 0) return e.first;
+    }
+    return d.back().first;
 }
 int sample_from(const std::vector<std::pair<int, double>>& d, std::mt19937_64& rng, int skip = -1) {
     double z = 0;
@@ -4446,6 +4474,12 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
                 std::vector<std::pair<float, int>> cd;
                 rcand(j, c.n_vocab, cd);
                 const auto dist = sample_dist(cd, sc);
+                if (sc.pos_rng) {   // (IK2_RNG_POS: the row's own number; a draft kept when it is the token picked)
+                    const int t = sample_at(dist, pos_u(sc.seed, sc.pos0 + j));
+                    next.push_back(t);
+                    if (j < B - 1 && t == dr[j]) continue;
+                    break;
+                }
                 if (j == B - 1) {
                     next.push_back(sample_from(dist, *sc.rng));
                     break;
@@ -4488,6 +4522,12 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
                 for (int v = 0; v < c.n_vocab; ++v) cd[v] = {row[v], v};
             }
             const auto dist = sample_dist(cd, sc);
+            if (sc.pos_rng) {   // (IK2_RNG_POS, as on the cache path)
+                const int t = sample_at(dist, pos_u(sc.seed, sc.pos0 + j));
+                next.push_back(t);
+                if (j < B - 1 && t == dr[j]) continue;
+                break;
+            }
             if (j == B - 1) {
                 next.push_back(sample_from(dist, *sc.rng));
                 break;
@@ -7355,6 +7395,9 @@ int main(int argc, char** argv) {
     //  nothing, 675 s against round 2's 573 s; with one layer kept 162 s, the results as accurate. 0: the old reserve)
     g_sup_room = getenv("IK2_SUP_ROOM") ? std::atoi(getenv("IK2_SUP_ROOM")) != 0 : !g_fast_want;
     g_taps16_on = getenv("IK2_TAPS16") && std::atoi(getenv("IK2_TAPS16"));
+    // (IK2_RNG_POS: on unless set on the cache path's one-request server - round 3: the same speed and acceptance with
+    //  real sampling; a seed's text no longer depends on the windows. The resident path keeps the old numbers unless set)
+    g_rng_pos = getenv("IK2_RNG_POS") ? std::atoi(getenv("IK2_RNG_POS")) != 0 : !g_fast_want;
     g_w16k_on = getenv("IK2_W16_KEEP") ? std::atoi(getenv("IK2_W16_KEEP")) != 0 : !g_fast_want;   // (on unless set)
     if (g_w16k_on && g_dense_q8)   // (the largest layer's planar matrices: what a visit's sub-chunks decode)
         for (const Layer& Ly : M.L) {
@@ -8985,6 +9028,9 @@ int main(int argc, char** argv) {
             }
             busy = true;
             if (seed >= 0) rng.seed((uint64_t) seed);
+            // (IK2_RNG_POS: the numbers come from the seed and the positions; without a seed one from rng)
+            const uint64_t pos_seed = g_rng_pos ? (seed >= 0 ? (uint64_t) seed : rng()) : 0;
+            long long pick_pos = 0;   // (IK2_RNG_POS: the position the next pick_top is for)
             g_cancel = 0;
             size_t L = 0;   // (a picture's position is the same only with the same rows: its hash beside its token)
             auto hsig = [&](size_t i) { return i < hist_sig.size() ? hist_sig[i] : (uint64_t) 0; };
@@ -9148,7 +9194,8 @@ int main(int argc, char** argv) {
                 }
                 double zk = 0;
                 for (int j = 0; j < keep; ++j) zk += pr[j];
-                double u = std::uniform_real_distribution<double>(0, zk)(rng);
+                double u = g_rng_pos ? pos_u(pos_seed, pick_pos) * zk
+                                     : std::uniform_real_distribution<double>(0, zk)(rng);
                 for (int j = 0; j < keep; ++j) {
                     u -= pr[j];
                     if (u <= 0) return cd[j].second;
@@ -9186,12 +9233,14 @@ int main(int argc, char** argv) {
                     if (it->first > best->first || (it->first == best->first && it->second < best->second)) best = it;
                 return best->second;
             };
+            long long win_pos = 0;   // (a window's row 0's position: IK2_RNG_POS)
             const RowSampler suffix_sample =
                 !forced.empty() ? RowSampler([&](const float* r, int j) {
                     const int at = suffix_base + j;
+                    pick_pos = win_pos + j;
                     return at < (int) forced.size() ? forced[at] : pick_row(r, j);
                 })
-                : temp > 0 ? RowSampler([&](const float* r, int j) { return pick_row(r, j); })
+                : temp > 0 ? RowSampler([&](const float* r, int j) { return pick_pos = win_pos + j, pick_row(r, j); })
                            : RowSampler{};
             int suffix_at = 0;
             SuffixStats suffix_stats;
@@ -9216,6 +9265,7 @@ int main(int argc, char** argv) {
                     reason = "cancelled";
                     break;
                 }
+                pick_pos = (long long) hist.size();   // (the token picked here goes there)
                 const int tok = i < (int) forced.size() ? forced[i]
                                 : temp <= 0           ? greedy_tok
                                 : pending_sample >= 0 ? pending_sample
@@ -9235,6 +9285,7 @@ int main(int argc, char** argv) {
                 if (suffix_window && i >= suffix_at) {
                     std::vector<int> next;
                     suffix_base = i + 1;
+                    win_pos = (long long) hist.size() + 1;
                     const int n =
                         verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample,
                                       use_cand, copy_src.empty() ? nullptr : &copy_src);
@@ -9275,6 +9326,7 @@ int main(int argc, char** argv) {
                 if (B >= 2) {
                     SampleCfg sc;
                     sc.temp = temp, sc.top_p = top_p, sc.top_k = top_k, sc.rng = &rng;
+                    sc.pos_rng = g_rng_pos, sc.seed = pos_seed, sc.pos0 = (int) hist.size() + 1;
                     if (!forced.empty() && !g_fast) sc.forced = &forced, sc.forced_at = i + 1;
                     std::vector<int> next;
                     const double ts = now();

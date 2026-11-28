@@ -412,6 +412,22 @@ bool g_cpu_sum = true;
 constexpr int kTokSlots = 128;      // the token path's picks a call at most (a verify window: 16 tokens of 8 picks)
 bool g_cpu_group = true;            // IK2_CPU_GROUP=0: every (token, expert) pick of the CPU lane a job of its own
 bool g_win_observe = true;          // IK2_WIN_OBSERVE=0: the cache policy does not see a verify window's picks
+// IK2_WIN_FIXED=1: a verify window's routing and the cache policy see only what was there before the window - the
+// cache bias marks the experts in VRAM as the window starts (not as its own copies come in), and the policy learns
+// from the window's picks of the inputs kept, after the verdict (win_learn).  Off: as before; it changes the
+// arithmetic a little (the routing of a window's later visits).
+bool g_win_fixed = false;
+std::vector<uint8_t> g_win_has;     // [n_layer * E]: in VRAM at the window's start
+struct WinPicks {
+    int vis, l;
+    std::vector<int> top;           // [T][K]
+};
+std::vector<WinPicks> g_win_picks;   // the window's visits in order
+int g_win_k = 0;
+// (IK2_WIN_FIXED with IK2_SUFFIX_REDO: the redo's one-token forwards learn nothing as they run - their picks wait
+//  here, a token's visits a vector, until the caller's win_learn gives the count kept, a cancellation's too)
+bool g_win_defer = false;
+std::vector<std::vector<WinPicks>> g_redo_picks;
 // IK2_REFILL: after a prompt read in layer-major passes the cache slots lent to its scratch come back filled, not
 // empty - 1: with the experts the prompt's last pass picked, ranked as the cache policy's rate learns picks (the
 // prompt's end weighs most), and the policy (IK2_CACHE_POLICY=schedule) learns that pass's picks too; 2: with the
@@ -1298,8 +1314,10 @@ struct ExpertCache {
         const int s = schedule_victim(P, t);
         return s >= 0 && schedule.value(l * E + e) > schedule.value(P.owner[s]);
     }
-    void observe_decode(int visit, int l, const int* top, int count, uint64_t t) {
-        schedule.observe(visit, l, top, count);
+    // (learn = false: the slots stamped, the policy's priorities not changed - see IK2_WIN_FIXED)
+    void observe_decode(int visit, int l, const int* top, int count, uint64_t t, bool learn = true) {
+        if (learn) schedule.observe(visit, l, top, count);
+        else schedule.at(visit);
         if (!schedule.active) return;
         Pool& P = pools[layer_pool[l]];
         for (int i = 0; i < count; ++i) {
@@ -3956,6 +3974,7 @@ static_assert(kBlockMax == ik2::kSpecBlockMax, "ik2_spec_ctl.hpp: the widest win
 void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode out_mode, const std::string& dump,
              std::vector<float>& logits_out, std::vector<int>* argmax_out, double& t_exp, int slot = 0);
 void rollback(Model& M, int n, int slot = 0);
+void win_learn(int n);
 // (the cache path - not every expert resident: the window through forward() as a verify window (g_rec), the
 //  rejected positions taken back by rollback(), each row's logits from the host copy)
 void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B, const SampleCfg& sc,
@@ -4050,6 +4069,7 @@ void spec_step(Model& M, ik2::draft::Drafter* drafter, int anchor, int P, int B,
             break;
         }
     const int m = (int) next.size();   // (the anchor and next[0 .. m - 2] are kept: m positions)
+    if (!g_fast) win_learn(m);
     if (m < B) {
         if (g_fast) block_rollback(m, slot);
         else rollback(M, m, slot);
@@ -4081,6 +4101,15 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
     dev_cache(0).kv_rows(pos0 + T);   // (IK2_KV_LEND: the cache slots these K / V rows reach are taken back first)
 #define W (*Wp)
 #define EC (*ECp)
+    const bool win_fixed = g_win_fixed && g_rec && T > 1;
+    if (win_fixed) {   // (IK2_WIN_FIXED: what is in VRAM as the window starts; its visits' picks, learnt after)
+        g_win_picks.clear(), g_win_k = c.K;
+        if (g_x_cache_bias > 0 && g_pool) {
+            g_win_has.resize((size_t) c.n_layer * c.E);
+            for (int l = 0; l < c.n_layer; ++l)
+                for (int e = 0; e < c.E; ++e) g_win_has[(size_t) l * c.E + e] = EC.has(l, e);
+        }
+    }
     // the embedding rows, normed (pinned host staging, no stream sync needed)
     {
         const size_t rb = (size_t) C / k::block_values(M.embd_type) * k::block_bytes(M.embd_type);
@@ -4198,7 +4227,10 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             }
             if (!g_x_bias_d) g_x_bias_d = dalloc<float>((size_t) 64 * c.E);
             float tmp_b[1024];
-            for (int e = 0; e < c.E; ++e) tmp_b[e] = g_x_bias_h[l][e] + (EC.has(l, e) ? g_x_cache_bias : 0.0f);
+            for (int e = 0; e < c.E; ++e) {
+                const bool in = win_fixed ? g_win_has[(size_t) l * c.E + e] != 0 : EC.has(l, e);
+                tmp_b[e] = g_x_bias_h[l][e] + (in ? g_x_cache_bias : 0.0f);
+            }
             float* bd = g_x_bias_d + (size_t) (vis % 64) * c.E;
             CU(cudaMemcpyAsync(bd, tmp_b, (size_t) c.E * 4, cudaMemcpyHostToDevice, g_s));
             route_bias = bd;
@@ -4489,10 +4521,16 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             float sg[kTokSlots], su[kTokSlots], wt[kTokSlots];
             const uint64_t tick = ++EC.tick;
             const cudaStream_t cst = g_overlap && !g_prof ? g_cs : g_s;
-            if (T == 1 && cpu_lane) EC.observe_decode(vis, l, top, S, tick);
+            if (T == 1 && cpu_lane) {
+                EC.observe_decode(vis, l, top, S, tick, !g_win_defer);
+                if (g_win_defer && !g_redo_picks.empty())   // (IK2_SUFFIX_REDO's replay: learnt after the verdict)
+                    g_redo_picks.back().push_back({vis, l, std::vector<int>(top, top + S)});
+            }
             // (a verify window's tokens are decoded ones: the policy sees each as the single-token path shows it)
-            if (T > 1 && g_rec && cpu_lane && g_win_observe)
-                for (int t = 0; t < T; ++t) EC.observe_decode(vis, l, top + t * c.K, c.K, tick);
+            if (T > 1 && g_rec && cpu_lane && g_win_observe) {
+                for (int t = 0; t < T; ++t) EC.observe_decode(vis, l, top + t * c.K, c.K, tick, !win_fixed);
+                if (win_fixed) g_win_picks.push_back({vis, l, std::vector<int>(top, top + S)});
+            }
             const uint8_t* where[kTokSlots];
             char late[kTokSlots] = {};
             int slot_of[kTokSlots];
@@ -5417,6 +5455,20 @@ void place_decode(Model& M, int depth) {
                  cold / 1073741824.0);
 }
 
+// IK2_WIN_FIXED: the cache policy learns the verify window's picks of its first n inputs - the ones kept - a token
+// at a time over its visits, as the single-token path shows them
+void win_learn(int n) {
+    if (!g_win_fixed) return;
+    auto& sch = dev_cache(0).schedule;
+    for (int t = 0; t < n; ++t)
+        for (const auto& w : g_win_picks)
+            if ((t + 1) * g_win_k <= (int) w.top.size()) sch.observe(w.vis, w.l, w.top.data() + (size_t) t * g_win_k, g_win_k);
+    g_win_picks.clear();
+    for (int t = 0; t < n && t < (int) g_redo_picks.size(); ++t)   // (IK2_SUFFIX_REDO's replayed tokens kept)
+        for (const auto& w : g_redo_picks[t]) sch.observe(w.vis, w.l, w.top.data(), (int) w.top.size());
+    g_redo_picks.clear();
+}
+
 // A repeated suffix proposes tokens already present earlier in this request. Every proposed
 // token is checked against the full target; the first mismatch supplies the next anchor.
 // On the cache path (the experts do not all fit in VRAM: g_fast off) a window is at most 16 inputs - the token
@@ -5445,6 +5497,7 @@ bool g_suffix_alt = false;
 // the token picked from a window's row j of logits (row j: what follows the window's input j); the row is null when
 // the window gave its rows' candidates instead (cand_rows: rcand(j), run_head's kCand)
 using RowSampler = std::function<int(const float*, int)>;
+// (IK2_WIN_FIXED: the caller commits the window's learning - win_learn - once it knows how many inputs it keeps)
 int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remaining, const std::vector<int>& stops,
                   std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample = {},
                   bool cand_rows = false, const std::vector<int>* alt = nullptr) {
@@ -5519,10 +5572,17 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
     static const bool redo = getenv("IK2_SUFFIX_REDO") && atoi(getenv("IK2_SUFFIX_REDO"));
     if (redo) {
         rollback(M, 0);
+        g_win_picks.clear();   // (IK2_WIN_FIXED: the replay's tokens learn as plain ones do, not the window too)
+        // (... once the caller's verdict says how many are kept: win_learn - a cancellation keeps the anchor only)
+        g_win_defer = g_win_fixed;
+        g_redo_picks.clear();
         std::vector<float> lo;
         std::vector<int> ag;
-        for (int j = 0; j < used; ++j)
+        for (int j = 0; j < used; ++j) {
+            if (g_win_defer) g_redo_picks.emplace_back();
             forward(M, sp + src + j, 1, end + j, false, OutMode::kArgmax, std::string(), lo, &ag, t_exp);
+        }
+        g_win_defer = false;
     } else if (used < n)
         rollback(M, used);
     return used;
@@ -5845,6 +5905,7 @@ int main(int argc, char** argv) {
     g_cpu_group = !getenv("IK2_CPU_GROUP") || std::atoi(getenv("IK2_CPU_GROUP"));
     g_win_observe = !getenv("IK2_WIN_OBSERVE") || std::atoi(getenv("IK2_WIN_OBSERVE"));
     g_rec_fused = !getenv("IK2_REC_FUSED") || std::atoi(getenv("IK2_REC_FUSED"));
+    g_win_fixed = getenv("IK2_WIN_FIXED") && std::atoi(getenv("IK2_WIN_FIXED"));
     g_suffix_alt = getenv("IK2_SUFFIX_ALT") && std::atoi(getenv("IK2_SUFFIX_ALT"));
     g_x_cache_bias = getenv("IK2_X_CACHE_BIAS") ? (float) std::atof(getenv("IK2_X_CACHE_BIAS")) : 0.0f;
     g_lazy_after = getenv("IK2_LAZY_AFTER") && std::atoi(getenv("IK2_LAZY_AFTER"));
@@ -8381,10 +8442,12 @@ int main(int argc, char** argv) {
                         hist.push_back(tok);
                         if (g_cancel) {
                             if (n > 1) rollback(M, 1);
+                            win_learn(1);   // (the anchor alone is kept)
                             last.clear();
                             reason = "cancelled";
                             break;
                         }
+                        win_learn(n);
                         for (int j = 0; j < n - 1; ++j) {
                             std::printf(serve_maya ? "T %d\n" : "@TOK %d\n", next[j]);
                             hist.push_back(next[j]);
@@ -8632,6 +8695,7 @@ int main(int argc, char** argv) {
             const int n = i < suffix_at ? 0
                                         : verify_suffix(M, suffix_hist, tok, gen - i - 1, {}, next, t_exp, suffix_stats,
                                                         cli_sample);
+            win_learn(n);
             suffix_hist.push_back(tok);
             if (n) {
                 for (int j = 0; j < n - 1; ++j) {
@@ -8841,6 +8905,9 @@ int main(int argc, char** argv) {
                 if (use_block && n_steps >= block_check) block_rollback(n + 1);
                 else rollback(M, n + 1);
             }
+            // (IK2_WIN_FIXED: the policy learns the window's kept inputs, as spec_step's and the server's callers do -
+            //  without it this loop's windows, nearly every step, taught the cache policy nothing)
+            if (!g_fast) win_learn(n + 1);
             ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n + 1, P);
             ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n);
             for (int j = 0; j < n && (int) out.size() < gen; ++j) out.push_back(dr[j]);

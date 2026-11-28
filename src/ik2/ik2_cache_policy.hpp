@@ -40,6 +40,11 @@ public:
         for (int e = 0; e < experts_; ++e) probability_[start + e] *= 1.0f - alpha;
         for (int i = 0; i < count; ++i) probability_[start + picks[i]] += alpha;
     }
+    // a visit's priorities without learning from its picks (a verify window's, learnt after its verdict: observe)
+    void at(int visit) {
+        active = enabled;
+        if (active) visit_ = visit % visits_;
+    }
     // a visit's picks of T tokens in a row ([T][count]) learnt in one go, as observe would one token at a time
     void observe_run(int layer, const int* picks, int T, int count) {
         const int start = layer * experts_;

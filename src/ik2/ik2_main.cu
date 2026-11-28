@@ -431,7 +431,7 @@ unsigned long long g_n_cpu_grouped = 0;   // picks that shared another pick's jo
 // a verify window's forward calls on the cache path (g_rec, T > 1): where their time goes and what their picks were
 struct WinTl {
     unsigned long long calls = 0, tokens = 0, hit = 0, waited = 0, cpu = 0, cpu_jobs = 0, lazy = 0;
-    double total = 0, sync = 0, pool = 0;
+    double total = 0, sync = 0, pool = 0, pick = 0;   // (pick: the rows' sampling after the forward)
 } g_wtl;
 // Experiments that change the model's arithmetic (measured against the unchanged model with IK2_FORCE and
 // IK2_LOGITS_OUT; off unless set):
@@ -5414,10 +5414,12 @@ struct SuffixStats {
     int accepted = 0;
     int cap = 0;          // (IK2_SUFFIX_CAP: this request's)
 };
-// the token picked from a window's row j of logits (row j: what follows the window's input j)
+// the token picked from a window's row j of logits (row j: what follows the window's input j); the row is null when
+// the window gave its rows' candidates instead (cand_rows: rcand(j), run_head's kCand)
 using RowSampler = std::function<int(const float*, int)>;
 int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remaining, const std::vector<int>& stops,
-                  std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample = {}) {
+                  std::vector<int>& next, double& t_exp, SuffixStats& stats, const RowSampler& sample = {},
+                  bool cand_rows = false) {
     const int match = suffix_match;
     const int end = (int)hist.size();
     if (!suffix_window || remaining < suffix_min || end < 2 * match) return 0;
@@ -5439,22 +5441,27 @@ int verify_suffix(Model& M, const std::vector<int>& hist, int anchor, int remain
     std::vector<int> predicted;
     ++stats.forwards;
     stats.offered += n - 1;
+    // (sampling from the rows' candidates: run_head finds them on the device for up to 16 rows, the 1000 largest
+    //  logits the whole row's sampling looks at, so only those come to the host)
+    const bool cand = sample && cand_rows && n <= 16;
     g_rec = true;
     const double tw = now();
-    forward(M, hist.data() + src, n, end, true, sample ? OutMode::kLogits : OutMode::kArgmax, std::string(), logits,
-            &predicted, t_exp);
+    forward(M, hist.data() + src, n, end, true, !sample ? OutMode::kArgmax : cand ? OutMode::kCand : OutMode::kLogits,
+            std::string(), logits, &predicted, t_exp);
     g_rec = false;
     g_wtl.total += now() - tw, ++g_wtl.calls, g_wtl.tokens += n;
     // Sample from the target once per committed next token. No random numbers
     // are consumed for positions beyond a rejected proposal.
+    const double tp = now();
     for (int i = 0; i < n; ++i) {
-        const int picked = sample ? sample(logits.data() + (size_t)i * M.c.n_vocab, i) : predicted[i];
+        const int picked = !sample ? predicted[i] : sample(cand ? nullptr : logits.data() + (size_t)i * M.c.n_vocab, i);
         next.push_back(picked);
         if (i + 1 == n || picked != hist[src + i + 1]) break;
         ++stats.accepted;
         if (std::find(stops.begin(), stops.end(), picked) != stops.end()) break;
     }
     const int used = (int)next.size();
+    g_wtl.pick += now() - tp;
     stats.inputs += used;
     static const bool log_win = getenv("IK2_SUFFIX_LOG") != nullptr;   // (a measurement switch: each window)
     if (log_win) std::fprintf(stderr, "SFXWIN %d %d %d\n", end, n, used);
@@ -5479,9 +5486,9 @@ void print_window_timeline() {
     std::fprintf(stderr,
                  "suffix windows: %llu, %.2f inputs each, %.1f ms each (waiting for the GPU before the routing %.1f, "
                  "for the CPU lane %.1f); picks a window: %.0f in VRAM, %.0f waited for, %.0f on the CPU in %.0f jobs, "
-                 "%.1f lazy copies\n",
+                 "%.1f lazy copies; the rows' sampling after it %.2f ms\n",
                  g_wtl.calls, g_wtl.tokens / n, g_wtl.total * 1e3 / n, g_wtl.sync * 1e3 / n, g_wtl.pool * 1e3 / n,
-                 g_wtl.hit / n, g_wtl.waited / n, g_wtl.cpu / n, g_wtl.cpu_jobs / n, g_wtl.lazy / n);
+                 g_wtl.hit / n, g_wtl.waited / n, g_wtl.cpu / n, g_wtl.cpu_jobs / n, g_wtl.lazy / n, g_wtl.pick * 1e3 / n);
     g_wtl = WinTl{};
 }
 
@@ -8249,12 +8256,23 @@ int main(int argc, char** argv) {
             int pending_sample = -1;
             // (a forced request - IK2_FORCE_Q - "picks" its own tokens: a window's proposals are checked against them)
             int suffix_base = 0;   // the request's token a window's row 0 picks
+            // (a window's row j: its logits r, or with r null its candidates - rcand; the same pick either way)
+            auto pick_row = [&](const float* r, int j) -> int {
+                if (r) return pick(r);
+                std::vector<std::pair<float, int>> cd;
+                rcand(j, c.n_vocab, cd);
+                if (temp > 0) return pick_top(cd);
+                auto best = cd.begin();
+                for (auto it = cd.begin(); it != cd.end(); ++it)
+                    if (it->first > best->first || (it->first == best->first && it->second < best->second)) best = it;
+                return best->second;
+            };
             const RowSampler suffix_sample =
                 !forced.empty() ? RowSampler([&](const float* r, int j) {
                     const int at = suffix_base + j;
-                    return at < (int) forced.size() ? forced[at] : pick(r);
+                    return at < (int) forced.size() ? forced[at] : pick_row(r, j);
                 })
-                : temp > 0 ? RowSampler([&](const float* r, int) { return pick(r); })
+                : temp > 0 ? RowSampler([&](const float* r, int j) { return pick_row(r, j); })
                            : RowSampler{};
             int suffix_at = 0;
             SuffixStats suffix_stats;
@@ -8299,7 +8317,8 @@ int main(int argc, char** argv) {
                     std::vector<int> next;
                     suffix_base = i + 1;
                     const int n =
-                        verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample);
+                        verify_suffix(M, hist, tok, max_new - i - 1, stops, next, t_exp, suffix_stats, suffix_sample,
+                                      use_cand);
                     if (n && spec_on) {   // (the drafter's context for the kept positions: their taps)
                         ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) hist.size());
                         ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);

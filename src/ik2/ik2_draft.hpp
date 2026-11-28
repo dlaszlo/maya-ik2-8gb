@@ -36,8 +36,11 @@ Drafter* load(const std::string& path, int C, int ctx, cublasHandle_t blas, cuda
 void fold(Drafter* d, const uint16_t* lm_f16, int n_rows);
 /// The context caches for positions pos0 .. pos0 + m - 1 from tap rows r0 .. r0 + m - 1 (taps [8][ld][C] F32).
 void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0);
+/// ... from FP16 taps (a long prompt pass's, IK2_TAPS16)
+void write_context(Drafter* d, const uint16_t* taps, int ld, int r0, int m, int pos0);
 /// f_rnn from tap row `row`.
 void set_f_rnn(Drafter* d, const float* taps, int ld, int row);
+void set_f_rnn(Drafter* d, const uint16_t* taps, int ld, int row);
 /// Drafts 7 tokens (out, host) after the anchor at position P; anchor_h: its embedding, normed (device [C] F32).
 /// lm_f16: the target's output head; n_vocab: the real rows (the argmax's range).
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,

@@ -1851,6 +1851,26 @@ extern "C" void on_usr1(int) { g_cancel = 1; }
 // inputs are kept, so that a verify window's rejected part can be taken back (rollback()).
 float* g_taps = nullptr;
 int g_taps_ld = 0, g_final_tap = 7;   // (the final normed hidden: tap 7, a looped model's 3)
+// IK2_TAPS16=1: a layer-major prompt pass whose scratch the cache lends keeps the drafter's taps in FP16 (g_taps16,
+// g_taps_ld rows a tap; half their bytes, so longer passes: the drafter rounds its mix of them to BF16 anyway)
+bool g_taps16_on = false;
+uint16_t* g_taps16 = nullptr;
+// a tap's rows [n][C] of the pass (src F32) into the taps, F32 or FP16
+void tap_store(int tap, size_t row0, const float* src, size_t n, int C, cudaStream_t s) {
+    const size_t at = ((size_t) tap * g_taps_ld + row0) * C;
+    if (g_taps16) k::to_f16(src, n * C, g_taps16 + at, s);
+    else CU(cudaMemcpyAsync(g_taps + at, src, n * C * 4, cudaMemcpyDeviceToDevice, s));
+}
+// the drafter's context for a prompt pass's n rows at p0 (and with last its f_rnn), from the taps as they are
+void draft_pass(ik2::draft::Drafter* d, int n, int p0, bool last) {
+    if (g_taps16) {
+        ik2::draft::write_context(d, g_taps16, g_taps_ld, 0, n, p0);
+        if (last) ik2::draft::set_f_rnn(d, g_taps16, g_taps_ld, n - 1);
+    } else {
+        ik2::draft::write_context(d, g_taps, g_taps_ld, 0, n, p0);
+        if (last) ik2::draft::set_f_rnn(d, g_taps, g_taps_ld, n - 1);
+    }
+}
 // the drafter's tap a visit's stream (at its start) is, or -1
 inline int draft_tap(const Config& c, int l, int vis) {
     if (c.n_pass == 1) return (l % 6 == 5 && l < c.n_layer - 1) ? l / 6 : -1;
@@ -4925,8 +4945,8 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
     const size_t n_bank = c.n_pass > 1 ? (size_t) (c.core1 - c.core0) / c.block : 0;
     float* lp_pre = n_bank ? (float*) take(T * C * 4) : nullptr;
     float* lp_bank = n_bank ? (float*) take(n_bank * T * C * 4) : nullptr;
-    // the drafter's taps of the pass's rows
-    float* taps = g_taps ? (float*) take((size_t) (g_final_tap + 1) * T * C * 4) : nullptr;
+    // the drafter's taps of the pass's rows (IK2_TAPS16: in FP16)
+    float* taps = g_taps ? (float*) take((size_t) (g_final_tap + 1) * T * C * (g_taps16_on ? 2 : 4)) : nullptr;
     if (W && base) {
         W->h = h, W->r = r, W->tmp = tmp, W->blocks = blocks, W->xq16_sup = xq, W->pos = pos, W->rlog = rlog;
         W->route_d = route, W->ex16 = ex16, W->h16 = h16, W->y32 = y32;
@@ -4934,7 +4954,7 @@ size_t big_carve(const Config& c, int T, size_t gu32_have, size_t lg_want, size_
         if (new_gu) W->gu32 = gu32, W->qkv = gu32, W->lg16 = (uint16_t*) gu32, W->gu32_cap = (size_t) T * 2 * F * 4;
         if (new_lg) W->lg = lg, W->lg16 = lg16, W->lg_cap = lg_want;
         if (n_bank) W->lp_pre = lp_pre, W->lp_bank = lp_bank;
-        if (taps) g_taps = taps, g_taps_ld = T;
+        if (taps) g_taps_ld = T, (g_taps16_on ? (void) (g_taps16 = (uint16_t*) taps) : (void) (g_taps = taps));
         W->blk_ld = (size_t) T;
         W->T_sup = T;
     }
@@ -5023,7 +5043,7 @@ void big_end(Work& W, ExpertCache& EC, BigScratch& bs) {
     W.ex16 = bs.ex16, W.h16 = bs.h16, W.pos = bs.pos, W.route_d = bs.route_d, W.gidx = bs.gidx, W.inv = bs.inv;
     W.blk_ld = bs.blk_ld, W.T_sup = bs.T_sup;
     W.lg = bs.lg, W.lg16 = bs.lg16, W.lg_cap = bs.lg_cap;
-    W.lp_pre = bs.lp_pre, W.lp_bank = bs.lp_bank, g_taps = bs.taps, g_taps_ld = bs.taps_ld;
+    W.lp_pre = bs.lp_pre, W.lp_bank = bs.lp_bank, g_taps = bs.taps, g_taps_ld = bs.taps_ld, g_taps16 = nullptr;
     EC.give_back(bs.pool);
     bs.pool = -1;
 }
@@ -5162,8 +5182,7 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         const bool looped = M.V[vis].pass > 0;
         if (g_taps) {   // (the drafter's taps: the stream at the start of its visits)
             const int tap = draft_tap(c, l, vis);
-            if (tap >= 0)
-                CU(cudaMemcpyAsync(g_taps + (size_t) tap * g_taps_ld * C, W.h, TC * 4, cudaMemcpyDeviceToDevice, g_s));
+            if (tap >= 0) tap_store(tap, 0, W.h, T, C, g_s);
         }
         for (int off = 0; off < T; off += sub_chunk) {
             const int ts = std::min(sub_chunk, T - off);
@@ -5239,7 +5258,12 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
         for (int i = 0; i < nb; ++i) st.st[i] = blk(i, 0);
         st.st[nb] = W.h;
         k::attn_res(st, nb + 1, M.out_res_score, 1, T, C, 1e-6f, W.tmp, g_s);
-        k::rms(W.tmp, M.out_norm, T, C, c.eps, g_taps + (size_t) g_final_tap * g_taps_ld * C, g_s);
+        if (g_taps16) {
+            k::rms(W.tmp, M.out_norm, T, C, c.eps, W.tmp, g_s);
+            tap_store(g_final_tap, 0, W.tmp, T, C, g_s);
+        } else {
+            k::rms(W.tmp, M.out_norm, T, C, c.eps, g_taps + (size_t) g_final_tap * g_taps_ld * C, g_s);
+        }
     }
     if (out_mode != OutMode::kNone) {
         g_pf.start();
@@ -6587,6 +6611,7 @@ int main(int argc, char** argv) {
     // expert cache lends while the prompt runs (big_begin) - on 8 GB a 512-token chunk copied each layer's experts in
     // again for every chunk, nearly all of a prompt's time.
     if (W.T_sup == 0 && n_gpu == 1 && !g_fast_want) W.T_sup = W.Tm;
+    g_taps16_on = getenv("IK2_TAPS16") && std::atoi(getenv("IK2_TAPS16"));
     // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once); 0: none,
     // the prompt a chunk at a time through forward()
     if (getenv("IK2_SUP")) {
@@ -8252,10 +8277,7 @@ int main(int argc, char** argv) {
                                             last_c ? OutMode::kLogits : OutMode::kNone, lo, nullptr, t_exp);
                         g_sup_last = false;
                         if (last_c) last = std::move(lo);
-                        if (drafter) {   // (the drafter's context for these positions, from their taps)
-                            ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, (int) p0);
-                            if (last_c) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
-                        }
+                        if (drafter) draft_pass(drafter, n, (int) p0, last_c);   // (its context, from the taps)
                         if (serve_maya) {   // (read, total, ms, tok/s, reused)
                             const double ms = (now() - t0) * 1e3;
                             std::printf("PP %zu %zu %.0f %.1f %d\n", p0 + n, ids.size(), ms,
@@ -8582,10 +8604,7 @@ int main(int argc, char** argv) {
             forward_prefill_sup(M, prompt.data() + p0, n, p0, sub_chunk, om, lo, &ag, t_exp);
             g_sup_last = false;
             if (last && !ag.empty()) first_best = ag[0];
-            if (drafter) {
-                ik2::draft::write_context(drafter, g_taps, g_taps_ld, 0, n, p0);
-                if (last) ik2::draft::set_f_rnn(drafter, g_taps, g_taps_ld, n - 1);
-            }
+            if (drafter) draft_pass(drafter, n, p0, last);
         }
         big_end(g_dev[0].W, dev_cache(0), bs);
         refill(M, dev_cache(0));

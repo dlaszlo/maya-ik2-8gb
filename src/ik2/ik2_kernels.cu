@@ -3952,14 +3952,18 @@ __global__ void to_bf16_kernel(const float* x, size_t n, uint16_t* y) {
     if (i < n) y[i] = f2bf_rn(x[i]);
 }
 
-__global__ void mix_rms_kernel(const float* x, int n_tap, size_t tap_stride, int C, const float* alpha, const float* w,
+__device__ __forceinline__ float tap_f32(float v) { return v; }
+__device__ __forceinline__ float tap_f32(uint16_t v) { return h2f(v); }
+// (the drafter's taps: F32, or FP16 - IK2_TAPS16)
+template <class X>
+__global__ void mix_rms_kernel(const X* x, int n_tap, size_t tap_stride, int C, const float* alpha, const float* w,
                                float eps, float* out) {
     __shared__ float sh[kBlk];
     const int row = blockIdx.x;
     float a = 0.0f;
     for (int c = threadIdx.x; c < C; c += kBlk) {
         float m = 0.0f;
-        for (int t = 0; t < n_tap; ++t) m += alpha[t] * x[(size_t) t * tap_stride + (size_t) row * C + c];
+        for (int t = 0; t < n_tap; ++t) m += alpha[t] * tap_f32(x[(size_t) t * tap_stride + (size_t) row * C + c]);
         out[(size_t) row * C + c] = m;
         a += m * m;
     }
@@ -5847,6 +5851,12 @@ void mix_rms(const float* x, int n_tap, size_t tap_stride, int rows, int C, cons
     if (rows <= 0) return;
     mix_rms_kernel<<<rows, kBlk, 0, s>>>(x, n_tap, tap_stride, C, alpha, w, eps, out);
     check("mix_rms");
+}
+void mix_rms(const uint16_t* x, int n_tap, size_t tap_stride, int rows, int C, const float* alpha, const float* w,
+             float eps, float* out, cudaStream_t s) {
+    if (rows <= 0) return;
+    mix_rms_kernel<<<rows, kBlk, 0, s>>>(x, n_tap, tap_stride, C, alpha, w, eps, out);
+    check("mix_rms (FP16 taps)");
 }
 void rope_neox(float* x, int rows, int heads, const int* pos, float theta, cudaStream_t s) {
     if (rows <= 0) return;

@@ -477,7 +477,8 @@ void fold(Drafter* d, const uint16_t* lm_f16, int n_rows) {
     d->vram += ((size_t) R + 1) * n_rows * 2 + (size_t) (kBlock - 1) * n_rows * 4;
 }
 
-void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0) {
+template <class X>
+void write_context_t(Drafter* d, const X* taps, int ld, int r0, int m, int pos0) {
     const int C = d->C, KD = d->KV * 128;
     for (auto& l : d->L) {
         const int li = (int) (&l - d->L.data());
@@ -521,10 +522,20 @@ void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos
     }
 }
 
-void set_f_rnn(Drafter* d, const float* taps, int ld, int row) {
+void write_context(Drafter* d, const float* taps, int ld, int r0, int m, int pos0) {
+    write_context_t(d, taps, ld, r0, m, pos0);
+}
+void write_context(Drafter* d, const uint16_t* taps, int ld, int r0, int m, int pos0) {
+    write_context_t(d, taps, ld, r0, m, pos0);
+}
+
+template <class X>
+void set_f_rnn_t(Drafter* d, const X* taps, int ld, int row) {
     k::mix_rms(taps + (size_t) row * d->C, d->taps, (size_t) ld * d->C, 1, d->C, d->alpha + d->L.size() * d->taps, d->mk_dflare,
                d->eps, d->f_rnn, d->s);
 }
+void set_f_rnn(Drafter* d, const float* taps, int ld, int row) { set_f_rnn_t(d, taps, ld, row); }
+void set_f_rnn(Drafter* d, const uint16_t* taps, int ld, int row) { set_f_rnn_t(d, taps, ld, row); }
 
 void propose(Drafter* d, int anchor, const float* anchor_h, int P, const uint16_t* lm_f16, int n_rows, int n_vocab,
              int* out, int proposals) {

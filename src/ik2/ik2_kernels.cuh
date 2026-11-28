@@ -390,6 +390,9 @@ void to_bf16(const float* x, size_t n, uint16_t* y, cudaStream_t s);
 /// out [rows][C] = rms(sum_k alpha[k] x[k][row]) * w: x's taps n_tap apart (tap_stride floats), alpha (device) [n_tap].
 void mix_rms(const float* x, int n_tap, size_t tap_stride, int rows, int C, const float* alpha, const float* w,
              float eps, float* out, cudaStream_t s);
+/// ... over FP16 taps (a long prompt pass's, IK2_TAPS16)
+void mix_rms(const uint16_t* x, int n_tap, size_t tap_stride, int rows, int C, const float* alpha, const float* w,
+             float eps, float* out, cudaStream_t s);
 /// NeoX rotary in place on x [rows][heads][128] at positions pos[row] (device), base theta (inverse frequencies in F32
 /// as torch computes them).
 void rope_neox(float* x, int rows, int heads, const int* pos, float theta, cudaStream_t s);

@@ -2495,6 +2495,10 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
 // copied in before the layer's routing is known: while the previous layer's experts and this layer's attention run.
 // The copy stream then has no idle gap between layers. Slots are taken at the current tick, which keeps the previous
 // layer's slots (still being computed) from being evicted; only done when the pool holds both layers with room.
+// IK2_SUP_ROOM=1: a layer-major prompt keeps one layer's slots (and the 64 or 80 of margin) out of what it lends,
+// not two; the next layer's prefetch takes what is left of the pool, its likeliest experts first (0: the prefetch
+// only with room for a whole layer, two layers kept - a long context on a small card then lends next to nothing)
+bool g_sup_room = false;
 void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work* Wpop = nullptr, int own = -1, int ahead = 1) {
     const int pr = ((l % Work::kPfRing) + Work::kPfRing) % Work::kPfRing;
     W.pf_layers[pr] = -1;
@@ -2502,7 +2506,10 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     if (!g_overlap || g_prof || l >= M.c.n_layer || (!dual() && M.L[l].dev != g_cur)) return;
     const Work& U = Wpop ? *Wpop : W;   // (whose picks so far: under EP, GPU 0's)
     const int E = M.c.E, pi = EC.layer_pool[l];
-    if (pi < 0 || EC.pools[pi].live() < (ahead + 1) * E + 64) return;
+    if (pi < 0) return;
+    // (the experts it may copy: a whole layer, or with IK2_SUP_ROOM what the pool has past the layers before it)
+    const int room = g_sup_room ? EC.pools[pi].live() - ahead * E - 64 : E;
+    if (room <= 0 || (!g_sup_room && EC.pools[pi].live() < (ahead + 1) * E + 64)) return;
     Layer& Ly = M.L[l];
     const uint64_t t = EC.tick + (uint64_t) ahead;   // (the tick its layer will run in: kept till then)
     W.pf_bs[pr].assign(E, -1);
@@ -2513,8 +2520,15 @@ void prefetch_layer(Model& M, int l, Work& W, ExpertCache& EC, int T, const Work
     // fifth of the prefetched experts went unused; 500 / 800 new tokens 4.2 / 4.3 -> 3.5 / 3.6 s, 21.8k unchanged)
     const double thr = getenv("IK2_PF_P") ? std::atof(getenv("IK2_PF_P")) : 0.999;
     const double picks = (double) T * M.c.K;
+    std::vector<int> order(E);   // (IK2_SUP_ROOM with less room than a layer: the most picked so far first)
+    for (int e = 0; e < E; ++e) order[e] = e;
+    if (room < E && known)
+        std::stable_sort(order.begin(), order.end(), [&](int a, int b) {
+            return U.use[(size_t) l * E + a] > U.use[(size_t) l * E + b];
+        });
     int n = 0;
-    for (int e = 0; e < E; ++e) {
+    for (int e : order) {
+        if (n >= room) break;
         if (EC.has(l, e) || (own >= 0 && ep_owner(l, e) != own)) continue;
         if (known) {
             const double pe = (U.use[(size_t) l * E + e] + 0.5) / (U.use_tot[l] + 0.5 * E);
@@ -4981,7 +4995,7 @@ int big_begin(const Model& M, Work& W, ExpertCache& EC, int n, int ctx_end, BigS
     for (size_t i = 0; i < EC.pools.size(); ++i) {
         const auto& Q = EC.pools[i];
         const int ext = EC.kv.pool == (int) i ? std::min(EC.kv.on, EC.kv_levels_for(ctx_end, 0)) * EC.kv.n_arr : 0;
-        const int k = std::min(Q.n_active, Q.n_active + ext - (2 * c.E + 80));
+        const int k = std::min(Q.n_active, Q.n_active + ext - ((g_sup_room ? 1 : 2) * c.E + 80));
         if (k > 0 && (p < 0 || (size_t) k * Q.slot_bytes > (size_t) k_max * EC.pools[p].slot_bytes)) p = (int) i, k_max = k;
     }
     if (p < 0) return W.T_sup;
@@ -6611,6 +6625,10 @@ int main(int argc, char** argv) {
     // expert cache lends while the prompt runs (big_begin) - on 8 GB a 512-token chunk copied each layer's experts in
     // again for every chunk, nearly all of a prompt's time.
     if (W.T_sup == 0 && n_gpu == 1 && !g_fast_want) W.T_sup = W.Tm;
+    // (IK2_SUP_ROOM: on unless set on the cache path - round 3: with round 2's defaults (the compact gates' VRAM) a
+    //  125k prompt with the drafter on 8 GB kept two layers' reserve (336 slots) out of a 334-slot pool and lent
+    //  nothing, 675 s against round 2's 573 s; with one layer kept 162 s, the results as accurate. 0: the old reserve)
+    g_sup_room = getenv("IK2_SUP_ROOM") ? std::atoi(getenv("IK2_SUP_ROOM")) != 0 : !g_fast_want;
     g_taps16_on = getenv("IK2_TAPS16") && std::atoi(getenv("IK2_TAPS16"));
     // IK2_SUP=N: tokens a layer-major prefill pass (each pass streams every expert not in the cache once); 0: none,
     // the prompt a chunk at a time through forward()

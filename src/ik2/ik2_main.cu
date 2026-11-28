@@ -48,6 +48,7 @@
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
+#include <sched.h>
 #endif
 
 #if defined(CUDART_VERSION) && CUDART_VERSION >= 13000
@@ -82,6 +83,7 @@ static inline cudaError_t memAdviseCompat(const void* devPtr, size_t count, cuda
 #include <atomic>
 #include <cctype>
 #include <fstream>
+#include <set>
 #include <functional>
 #include <condition_variable>
 #include <deque>
@@ -393,6 +395,32 @@ bool g_overlap = true;      // IK2_OVERLAP=0: the copies on the compute stream, 
 // The CPU lane (IK2_CPU=1: on): a missing NVFP4 expert computed in host memory by the pool while the others' blocks
 // are copied; its own blocks follow on the copy stream without being waited for ("lazy"), so it is in VRAM next time.
 ik2::cpu::Pool* g_pool = nullptr;
+// the physical cores this process may use: the distinct (package, core) pairs of the CPUs that are online and in its
+// affinity mask (sched_getaffinity: taskset, a cgroup's cpuset, a container's CPUs); Linux sysfs; 0 when not known
+int physical_cores() {
+    const int n_max = 4096;
+    cpu_set_t* m = CPU_ALLOC(n_max);
+    const size_t ms = CPU_ALLOC_SIZE(n_max);
+    if (!m) return 0;
+    CPU_ZERO_S(ms, m);
+    if (sched_getaffinity(0, ms, m) != 0) { CPU_FREE(m); return 0; }
+    std::set<std::pair<int, int>> cores;
+    for (int i = 0; i < n_max; ++i) {
+        if (!CPU_ISSET_S(i, ms, m)) continue;
+        const std::string d = "/sys/devices/system/cpu/cpu" + std::to_string(i);
+        std::ifstream on(d + "/online");   // (cpu0 often has no such file: online)
+        int o = 1;
+        if (on && !(on >> o)) o = 1;
+        if (!o) continue;
+        std::ifstream fc(d + "/topology/core_id"), fp(d + "/topology/physical_package_id");
+        int core = -1, pkg = 0;
+        if (!fc || !(fc >> core)) continue;
+        if (fp) fp >> pkg;
+        cores.insert({pkg, core});
+    }
+    CPU_FREE(m);
+    return (int) cores.size();
+}
 double g_t_cpu_f[2] = {0.5e-3, 1.0e-3};   // seconds an expert on the pool, NVFP4 and Q8_0 (measured as it runs)
 double& g_t_cpu = g_t_cpu_f[0];
 bool g_cpu_q8 = false;                     // IK2_CPU_Q8=1: Q8_0 experts on the CPU lane too
@@ -6614,6 +6642,7 @@ static void meas_occ(int n_layer, int E) {   // IK2_OCC=1: the slots each layer'
 int main(int argc, char** argv) {
     std::string model, toks, dump, draft_path;
     int gen = 16, chunk = 2048, ctx = 262144, threads = 8, n_gpu = 1;
+    bool threads_set = false;   // (no --threads: the main thread and a CPU-lane worker a physical core)
     bool serve = false, serve_maya = true;   // (--serve: Maya's engine protocol; --serve-ik2: the @-line one)
     std::vector<int> eos_ids;                 // --eos a,b: the tokens a request ends at (Maya's protocol)
     double cache_gb = 60;
@@ -6637,7 +6666,7 @@ int main(int argc, char** argv) {
         else if (a == "--chunk") chunk = std::atoi(next().c_str());
         else if (a == "--ctx" || a == "--max-context") ctx = std::atoi(next().c_str());   // (--max-context: serve/server.py's name)
         else if (a == "--cache-gb") cache_gb = std::atof(next().c_str());
-        else if (a == "--threads") threads = std::atoi(next().c_str());
+        else if (a == "--threads") threads = std::atoi(next().c_str()), threads_set = true;
         else if (a == "--gpus") n_gpu = std::atoi(next().c_str());
         else if (a == "--parallel") {
             g_parallel = std::atoi(next().c_str());
@@ -6859,6 +6888,12 @@ int main(int argc, char** argv) {
     for (auto& e : g_ring) CU(cudaEventCreateWithFlags(&e, cudaEventDisableTiming));
     // (off by default: on an RTX PRO 6000 node's Xeon 6737P an NVFP4 expert takes 0.73 ms on 7 threads against 0.33 ms
     //  over PCIe, and the lane measured 16.4 against 16.8 tok/s - IK2_CPU=1 to try it)
+    if (!threads_set) {   // (the CPU lane's workers one a physical core, and the thread that drives the GPU: on a 6-core
+                          //  i5-12500 the 7 measured best; a core's second hardware thread only shares its memory port)
+        const int pc = physical_cores();
+        if (pc > 0) threads = pc + 1;
+        std::printf("threads: %d (%d physical cores + the main thread; --threads N sets them)\n", threads, pc);
+    }
     if (getenv("IK2_CPU") && std::atoi(getenv("IK2_CPU")) && ik2::cpu::available() && threads > 1 && n_gpu == 1)
         g_pool = new ik2::cpu::Pool(threads - 1);
     if (getenv("IK2_CPU_Q8")) g_cpu_q8 = std::atoi(getenv("IK2_CPU_Q8")) != 0;

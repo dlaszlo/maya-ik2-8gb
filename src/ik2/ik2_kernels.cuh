@@ -43,7 +43,9 @@ void l2clip(const float* x, const float* scale, int rows, int G, int D, float th
 /// Then hist = the last 3 rows of xp.  y must not alias x.
 void conv4(const float* x, float* hist, const float* w, const float* dyn, int heads, int T, int C, float* y,
            cudaStream_t s);
-/// Residual-fused short conv: same as conv4, plus residual[t][c] added to y[t][c] when residual != nullptr.
+/// Residual-fused short conv: same as conv4, plus residual[t][c] added to y[t][c] when residual != nullptr.  Up to
+/// kConvFusedMaxT tokens one launch (conv_block's arithmetic), more a tiled one.
+constexpr int kConvFusedMaxT = 16;
 void conv4_res(const float* x, float* hist, const float* w, const float* dyn, int heads, int T, int C,
                const float* residual, float* y, cudaStream_t s);
 

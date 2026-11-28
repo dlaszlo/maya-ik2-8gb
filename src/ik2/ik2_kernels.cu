@@ -428,7 +428,6 @@ __global__ void l2clip_kernel(const float* x, const float* scale, int G, int D, 
     for (int d = threadIdx.x; d < D; d += 128) yr[d] = xr[d] * (sc ? sc[d] : 1.0f) * f;
 }
 
-constexpr int kConvFusedMaxT = 16;
 constexpr int kConvTileT = 16;
 
 // Single-launch channel-mapped conv4 for small T (T <= kConvFusedMaxT): y must not alias x.

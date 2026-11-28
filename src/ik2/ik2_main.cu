@@ -1843,6 +1843,20 @@ void conv_rec(Layer& Ly, int which, const float* x, const float* hist, int T, in
     CU(cudaMemcpyAsync(Ly.rec_old[which], hist, (size_t) 3 * Cc * 4, cudaMemcpyDeviceToDevice, g_s));
     CU(cudaMemcpyAsync(Ly.rec_x[which], x, (size_t) T * Cc * 4, cudaMemcpyDeviceToDevice, g_s));
 }
+// IK2_REC_FUSED=0: a verify window's conv records two copies each and its rollback a launch a conv (the comparison)
+bool g_rec_fused = true;
+// a short conv (conv4_res) and, in a verify window, its record: a window of up to kConvFusedMaxT tokens in one launch -
+// conv_block writes the record as it runs, with the fused kernel's arithmetic - as the resident path's windows do
+void conv_res_rec(Layer& Ly, int which, const float* x, float* hist, const float* w, const float* dyn, int heads, int T,
+                  int Cc, const float* res, float* y) {
+    if (g_rec && g_rec_fused && T <= k::kConvFusedMaxT) {
+        k::conv_block(x, Cc, hist, w, dyn, heads * 4, heads, T, Cc, res, Cc, y, Cc, Ly.rec_old[which], Ly.rec_x[which],
+                      g_s);
+        return;
+    }
+    conv_rec(Ly, which, x, hist, T, Cc);
+    k::conv4_res(x, hist, w, dyn, heads, T, Cc, res, y, g_s);
+}
 
 // The pictures of the request running (GENI): the image encoder's rows (maya-vision's SVE1 records, [n][C] F32), each
 // in place of one image token of the prompt - the model reads them as they are, without the embedding's norm.
@@ -2201,10 +2215,8 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             matmul(Ly.wgate, in_q, W.x16, T, gate_p, HD);
             gemm16(Ly.sink16, c.H, C, W.x16, T, sink_p, c.H);
         }
-        conv_rec(Ly, 0, k_p, Ly.h_k, T, KD);
-        conv_rec(Ly, 1, v_p, Ly.h_v, T, KD);
-        k::conv4(k_p, Ly.h_k, Ly.sc_k, nullptr, 0, T, KD, W.kconv, g_s);
-        k::conv4(v_p, Ly.h_v, Ly.sc_v, nullptr, 0, T, KD, W.vconv, g_s);
+        conv_res_rec(Ly, 0, k_p, Ly.h_k, Ly.sc_k, nullptr, 0, T, KD, nullptr, W.kconv);
+        conv_res_rec(Ly, 1, v_p, Ly.h_v, Ly.sc_v, nullptr, 0, T, KD, nullptr, W.vconv);
     } else {
         if (Ly.wqrg.N > 0) {
             matmul(Ly.wqrg, in_q, W.x16, T, W.qkv, Ly.wqrg.N);
@@ -2237,8 +2249,7 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             } else {
                 unpack_segments(W.qkv + off_k, T, {{W.kk, KD}, {W.dyn, c.KV * 4}}, g_s);
             }
-            conv_rec(Ly, 0, k_p, Ly.h_k, T, KD);
-            k::conv4(k_p, Ly.h_k, Ly.sc_k, kd_p, c.KV, T, KD, W.kconv, g_s);
+            conv_res_rec(Ly, 0, k_p, Ly.h_k, Ly.sc_k, kd_p, c.KV, T, KD, nullptr, W.kconv);
 
             matmul(Ly.wv_dyn, in_v, xv16, T, W.qkv + off_v, Ly.wv_dyn.N);
             if (T == 1) {
@@ -2247,18 +2258,15 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
             } else {
                 unpack_segments(W.qkv + off_v, T, {{W.vv, KD}, {W.dyn, c.KV * 4}}, g_s);
             }
-            conv_rec(Ly, 1, v_p, Ly.h_v, T, KD);
-            k::conv4(v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, T, KD, W.vconv, g_s);
+            conv_res_rec(Ly, 1, v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, T, KD, nullptr, W.vconv);
         } else {
             matmul(Ly.wk, in_k, xk16, T, k_p, KD);
             gemm16(Ly.sc_k_dyn16, c.KV * 4, C, xk16, T, kd_p, c.KV * 4);
-            conv_rec(Ly, 0, k_p, Ly.h_k, T, KD);
-            k::conv4(k_p, Ly.h_k, Ly.sc_k, kd_p, c.KV, T, KD, W.kconv, g_s);
+            conv_res_rec(Ly, 0, k_p, Ly.h_k, Ly.sc_k, kd_p, c.KV, T, KD, nullptr, W.kconv);
 
             matmul(Ly.wv, in_v, xv16, T, v_p, KD);
             gemm16(Ly.sc_v_dyn16, c.KV * 4, C, xv16, T, vd_p, c.KV * 4);
-            conv_rec(Ly, 1, v_p, Ly.h_v, T, KD);
-            k::conv4(v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, T, KD, W.vconv, g_s);
+            conv_res_rec(Ly, 1, v_p, Ly.h_v, Ly.sc_v, vd_p, c.KV, T, KD, nullptr, W.vconv);
         }
     }
     const float k_scale = c.qk_clip <= 28.0f ? 16.0f : 1.0f;
@@ -2437,12 +2445,11 @@ void run_layer_attn(const Model& M, Layer& Ly, int l, int T, int pos0, const flo
     k::gate_mul_f16(W.o, gate_p, (size_t) T * HD, W.x16, g_dense_q8 && T == 1, g_s);
     if (!g_cov.dir.empty()) cov_add(l, 3, W.x16, T, HD);
     matmul(Ly.wo, W.o, W.x16, T, W.tmp, C);
-    conv_rec(Ly, 2, W.tmp, Ly.h_attn, T, C);
     if (l % c.block == 0) {
         CU(cudaMemcpyAsync(blk(nb), h_in, TC * 4, cudaMemcpyDeviceToDevice, g_s));
-        k::conv4(W.tmp, Ly.h_attn, Ly.sc_attn, nullptr, 0, T, C, r_out, g_s);
+        conv_res_rec(Ly, 2, W.tmp, Ly.h_attn, Ly.sc_attn, nullptr, 0, T, C, nullptr, r_out);
     } else {
-        k::conv4_res(W.tmp, Ly.h_attn, Ly.sc_attn, nullptr, 0, T, C, h_in, r_out, g_s);
+        conv_res_rec(Ly, 2, W.tmp, Ly.h_attn, Ly.sc_attn, nullptr, 0, T, C, h_in, r_out);
     }
 }
 
@@ -2776,8 +2783,7 @@ void run_prefill_moe(const Model& M, Layer& Ly, int l, int T, const uint16_t* xq
     }
     g_pf.lap(g_pf.experts);
     t_exp += now() - te0;
-    conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-    k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, r_in, h_out, g_s);
+    conv_res_rec(Ly, 3, W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, r_in, h_out);
 }
 
 void run_head(const Model& M, int T, bool all_logits, OutMode out_mode, int nb, const float* h_in, Work& W,
@@ -4326,8 +4332,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                                    c.K, Cd, W.tmp + Cd, false, g_s);
             }
             t_exp += now() - te0;
-            conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
+            conv_res_rec(Ly, 3, W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
@@ -4416,8 +4421,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                                    false, g_s);
             }
             t_exp += now() - te0;
-            conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
+            conv_res_rec(Ly, 3, W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
         }
@@ -4469,8 +4473,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
                                false, g_s);
             g_pf.lap(g_pf.experts);
             t_exp += now() - te0;
-            conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
+            conv_res_rec(Ly, 3, W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h);
             g_pf.lap(g_pf.rest);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
             continue;
@@ -4811,8 +4814,7 @@ void forward(Model& M, const int* tok, int T, int pos0, bool all_logits, OutMode
             k::moe_combine_f32(W.y32, pid, pwt, T, c.K, C, W.tmp, false, g_s);
             g_pf.lap(g_pf.experts);
             t_exp += now() - te0;
-            conv_rec(Ly, 3, W.tmp, Ly.h_mlp, T, C);
-            k::conv4_res(W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h, g_s);
+            conv_res_rec(Ly, 3, W.tmp, Ly.h_mlp, Ly.sc_mlp, nullptr, 0, T, C, W.r, W.h);
             g_pf.lap(g_pf.rest);
             if (T == 1 || g_rec) TL.lap(TL.tail);
             dump_f("blk." + std::to_string(vis) + ".out", W.h, TC);
@@ -5232,9 +5234,30 @@ void forward_prefill_sup(Model& M, const int* tok, int T, int pos0, int sub_chun
     }
 }
 
-// every short conv's history as after the first n of the verify window's tokens
+// every short conv's history as after the first n of the verify window's tokens: one launch over a slot's table of
+// every visit's four records (rollback_block, as the resident path's) when the layers are on one GPU
 void rollback(Model& M, int n, int slot) {
     const int C = M.c.C, KD = M.c.KV * M.c.D;
+    static std::vector<k::ConvRec*> tabs;
+    static int n_recs = 0;
+    static const bool one_dev = std::all_of(M.L.begin(), M.L.end(), [&](const Layer& L) { return L.dev == M.L[0].dev; });
+    if (g_rec_fused && one_dev) {
+        if ((int) tabs.size() <= slot) tabs.resize(slot + 1, nullptr);
+        if (!tabs[slot]) {   // (the records' arrays are set at load; the histories are the slot's)
+            std::vector<k::ConvRec> recs;
+            for (int vis = 0; vis < (int) M.V.size(); ++vis) {
+                Layer& Ly = bind_visit(M, vis, slot);
+                float* hist[4] = {Ly.h_k, Ly.h_v, Ly.h_attn, Ly.h_mlp};
+                const int cc[4] = {KD, KD, C, C};
+                for (int i = 0; i < 4; ++i) recs.push_back({Ly.rec_old[i], Ly.rec_x[i], hist[i], cc[i]});
+            }
+            n_recs = (int) recs.size();
+            tabs[slot] = dalloc<k::ConvRec>(recs.size());
+            CU(cudaMemcpy(tabs[slot], recs.data(), recs.size() * sizeof(k::ConvRec), cudaMemcpyHostToDevice));
+        }
+        k::rollback_block(tabs[slot], n_recs, n, g_s);
+        return;
+    }
     for (int vis = 0; vis < (int) M.V.size(); ++vis) {
         Layer& Ly = bind_visit(M, vis, slot);
         float* hist[4] = {Ly.h_k, Ly.h_v, Ly.h_attn, Ly.h_mlp};
@@ -5796,6 +5819,7 @@ int main(int argc, char** argv) {
     g_cpu_sum = !getenv("IK2_CPU_SUM") || std::atoi(getenv("IK2_CPU_SUM"));
     g_cpu_group = !getenv("IK2_CPU_GROUP") || std::atoi(getenv("IK2_CPU_GROUP"));
     g_win_observe = !getenv("IK2_WIN_OBSERVE") || std::atoi(getenv("IK2_WIN_OBSERVE"));
+    g_rec_fused = !getenv("IK2_REC_FUSED") || std::atoi(getenv("IK2_REC_FUSED"));
     g_x_cache_bias = getenv("IK2_X_CACHE_BIAS") ? (float) std::atof(getenv("IK2_X_CACHE_BIAS")) : 0.0f;
     g_lazy_after = getenv("IK2_LAZY_AFTER") && std::atoi(getenv("IK2_LAZY_AFTER"));
     g_x_miss_skip = getenv("IK2_X_MISS_SKIP") ? std::clamp((float) std::atof(getenv("IK2_X_MISS_SKIP")), 0.0f, 0.12f) : 0.0f;
